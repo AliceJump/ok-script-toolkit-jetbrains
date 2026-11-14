@@ -12,7 +12,11 @@ from pathlib import Path
 import sys
 
 PLUGIN_ID = "com.alicejump.okscripttoolkit"
-LEGACY_METHOD = "Deprecated method com.intellij.openapi.fileEditor.FileEditorManager.openFile("
+LEGACY_METHOD = (
+    "Deprecated method com.intellij.openapi.fileEditor.FileEditorManager.openFile("
+    "com.intellij.openapi.vfs.VirtualFile arg0, boolean arg1)"
+    " : com.intellij.openapi.fileEditor.FileEditor[]"
+)
 EXPECTED_CALLERS = Counter({
     "com.alicejump.okscripttoolkit.ui.TemplatesEditorKt.openTemplateGalleryEditor": 1,
     "com.alicejump.okscripttoolkit.ui.CharacterManagerEditorKt.openCharacterManager": 1,
@@ -32,9 +36,9 @@ def check_report(root: Path) -> int:
     for line in files[0].read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
-        if line.startswith(LEGACY_METHOD) and " is invoked in " in line:
-            caller = line.split(" is invoked in ", 1)[1].split("(", 1)[0]
-            found[caller] += 1
+        method, separator, caller = line.partition(" is invoked in ")
+        if method == LEGACY_METHOD and separator:
+            found[caller.split("(", 1)[0]] += 1
         else:
             unexpected.append(line)
 

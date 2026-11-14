@@ -81,6 +81,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Test deprecated API report baseline
+        run: python3 -m unittest discover -s scripts/tests -v
       - name: Check out shared Python scripts and convention schema
         uses: actions/checkout@v4
         with:
