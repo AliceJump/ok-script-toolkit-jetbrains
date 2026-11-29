@@ -152,13 +152,13 @@ class SplitTemplateExportTest {
             val old = Files.writeString(output.resolve("old_12x10_0_0.png"), "old crop")
             val enum = f.assets.resolve("Labels.py")
             if (fault != "created") Files.writeString(enum, "old enum")
-            val failure = assertFailsWith<IllegalArgumentException> {
+            val failure = assertFailsWith<TemplateEnumRevisionChangedException> {
                 SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enum, writeEnum = { file, _ ->
                     Files.writeString(file, "new generated enum")
                     if (fault == "removed") Files.delete(enum) else Files.writeString(enum, "external $fault enum")
                 })
             }
-            assertEquals(OkScriptToolkitBundle.message("templateAsset.splitOutputChanged"), failure.message, fault)
+            assertEquals(OkScriptToolkitBundle.message("templateAsset.exportEnumChanged", enum), failure.message, fault)
             assertEquals("old crop", Files.readString(old), fault)
             assertEquals(listOf(old), Files.list(output).use { it.toList() }, fault)
             if (fault == "removed") assertFalse(Files.exists(enum))
@@ -188,6 +188,115 @@ class SplitTemplateExportTest {
         Files.delete(destination)
         linkSplitFileWithoutReplacing(staged, destination)
         assertEquals("completed new crop", Files.readString(destination))
+    }
+
+    @Test
+    fun `backup rechecks the version actually captured and preserves any competing public entry`() {
+        for (competingEntry in listOf(false, true)) {
+            val f = fixture()
+            val output = Files.createDirectories(f.assets.resolve("templates"))
+            val destination = Files.writeString(output.resolve("old_12x10_0_0.png"), "original")
+            val stage = Files.createDirectory(f.assets.resolve("stage"))
+            val backup = stage.resolve("old.png")
+            val staged = Files.writeString(stage.resolve("new.png"), "generated")
+            val workspace = prepareTemplateFileWorkspace(output)
+            val move = TemplateFileMove(destination, staged, backup, readTemplateFileRevision(destination), { IllegalStateException("changed") })
+            assertFailsWith<IllegalStateException> {
+                commitTemplateFile(move, workspace) { from, to ->
+                    Files.writeString(from, "external version before backup")
+                    Files.move(from, to)
+                    if (competingEntry) Files.writeString(from, "another public version")
+                }
+            }
+            assertTrue(move.hadOriginal)
+            assertNull(move.installed)
+            if (competingEntry) {
+                assertFailsWith<IllegalStateException> { rollbackTemplateFile(move, workspace) }
+                assertEquals("another public version", Files.readString(destination))
+                assertEquals("external version before backup", Files.readString(backup))
+            } else {
+                rollbackTemplateFile(move, workspace)
+                assertEquals("external version before backup", Files.readString(destination))
+                assertFalse(Files.exists(backup))
+            }
+        }
+    }
+
+    @Test
+    fun `rollback checks a quarantined entry and never unlinks a newer public replacement`() {
+        for (beforeCapture in listOf(true, false)) {
+            val f = fixture()
+            val output = Files.createDirectories(f.assets.resolve("templates"))
+            val destination = Files.writeString(output.resolve("old_12x10_0_0.png"), "original")
+            val stage = Files.createDirectory(f.assets.resolve("stage"))
+            val backup = stage.resolve("old.png")
+            val staged = Files.writeString(stage.resolve("new.png"), "generated")
+            val workspace = prepareTemplateFileWorkspace(output)
+            val move = TemplateFileMove(destination, staged, backup, readTemplateFileRevision(destination), { IllegalStateException("changed") })
+            commitTemplateFile(move, workspace)
+            assertFailsWith<IllegalStateException> {
+                rollbackTemplateFile(move, workspace) { from, to ->
+                    if (beforeCapture) Files.writeString(from, "external rollback content")
+                    Files.move(from, to)
+                    if (!beforeCapture) Files.writeString(from, "external rollback content")
+                }
+            }
+            assertEquals("external rollback content", Files.readString(destination))
+            assertEquals("original", Files.readString(backup), "keep the original recoverable without replacing external edits")
+        }
+    }
+
+    @Test
+    fun `hard link preflight failure preserves output and normal workspaces do not confuse the strict loader`() {
+        val f = fixture()
+        SplitTemplateExport.export(f.data, f.source, f.assets)
+        val output = f.assets.resolve("templates")
+        var sawStagingDirectory = false
+        SplitTemplateExport.export(f.data, f.source, f.assets, onProgress = { _, _ ->
+            val stages = Files.list(output).use { entries ->
+                entries.filter { it.fileName.toString().startsWith(".ok-toolkit-split-") }.toList()
+            }
+            for (stage in stages) {
+                sawStagingDirectory = true
+                assertEquals(output.toRealPath(), stage.parent.toRealPath(), "backups must stay on the output filesystem, including mount points")
+                assertTrue(Files.isDirectory(stage.resolve("new")))
+                assertEquals(setOf("保存_1920x1080_按钮"), RuntimeTemplateSources.loadSplit(output, f.root).keys)
+            }
+        })
+        assertTrue(sawStagingDirectory, "the strict loader must ignore the live staging child directory")
+        val original = Files.list(output).use { it.toList() }.single()
+        val originalBytes = Files.readAllBytes(original)
+        val error = assertFailsWith<IllegalStateException> {
+            prepareTemplateFileWorkspace(output) { _, _ -> throw UnsupportedOperationException("hard links unavailable") }
+        }
+        assertEquals(OkScriptToolkitBundle.message("templateAsset.exportHardLinksUnavailable", output), error.message)
+        assertEquals(listOf(original), Files.list(output).use { it.toList() })
+        assertContentEquals(originalBytes, Files.readAllBytes(original))
+        val workspace = prepareTemplateFileWorkspace(output)
+        Files.writeString(workspace.resolve("incomplete.tmp"), "not a PNG")
+        assertEquals(setOf("保存_1920x1080_按钮"), RuntimeTemplateSources.loadSplit(output, f.root).keys)
+    }
+
+    @Test
+    fun `file revision survives own moves and links but detects same-metadata content edits`() {
+        val f = fixture()
+        val file = Files.writeString(f.root.resolve("Labels.py"), "old enum\n")
+        val timestamp = java.nio.file.attribute.FileTime.fromMillis(1111111111000)
+        Files.setLastModifiedTime(file, timestamp)
+        val original = readTemplateFileRevision(file)
+        val renamed = f.root.resolve("renamed.py")
+        Files.move(file, renamed)
+        assertEquals(original, readTemplateFileRevision(renamed))
+        Files.createLink(file, renamed)
+        assertEquals(original, readTemplateFileRevision(file))
+        Files.writeString(file, "new enum\n")
+        Files.setLastModifiedTime(file, timestamp)
+        val edited = readTemplateFileRevision(file)
+        assertTrue(original is TemplateFileRevision.Present && edited is TemplateFileRevision.Present)
+        assertEquals(original.identity, edited.identity)
+        assertEquals(original.size, edited.size)
+        assertEquals(original.modified, edited.modified)
+        assertTrue(original.sha256 != edited.sha256)
     }
 
     @Test
@@ -286,7 +395,7 @@ class SplitTemplateExportTest {
                 assertTrue(entered.await(10, TimeUnit.SECONDS), "$format must acquire its resources before reporting progress")
                 assertFailsWith<IllegalStateException> {
                     SplitTemplateExport.export(f.data, f.source, otherTarget, enumFile = aliasedEnum,
-                        writeEnum = { _, _ -> error("a rejected export must not write") })
+                        writeEnum = { _, _ -> throw AssertionError("a rejected export must not write") })
                 }
                 assertFailsWith<IllegalStateException> {
                     service.saveToAssets(otherTarget.toString(), true, aliasedEnum.toString(), TemplateExportFormat.PACKED) { _, _ -> }
@@ -333,11 +442,13 @@ class SplitTemplateExportTest {
             }
             try {
                 assertTrue(entered.await(10, TimeUnit.SECONDS))
-                assertFailsWith<IllegalStateException> {
+                val busy = assertFailsWith<IllegalStateException> {
                     if (parentFirst) SplitTemplateExport.export(f.data, f.source, customTarget, enumFile = nestedEnum,
-                        writeEnum = { _, _ -> error("a rejected export must not write") })
+                        writeEnum = { _, _ -> throw AssertionError("a rejected export must not write") })
                     else service.saveToAssets(f.assets.toString(), true, packedEnum.toString(), TemplateExportFormat.PACKED) { _, _ -> }
                 }
+                val busyPath = if (parentFirst) nestedEnum.toRealPath() else f.assets.toRealPath()
+                assertEquals(OkScriptToolkitBundle.message("templateAsset.exportBusy", busyPath), busy.message)
                 val independentTarget = if (parentFirst) customTarget else f.root.resolve("assets2")
                 val independentEnum = if (parentFirst) f.root.resolve("independent/Labels.py") else packedEnum
                 SplitTemplateExport.export(f.data, f.source, independentTarget, enumFile = independentEnum,

@@ -11,6 +11,7 @@ import com.alicejump.okscripttoolkit.core.PointCatalogService
 import com.alicejump.okscripttoolkit.core.ResourceAuthoring
 import com.alicejump.okscripttoolkit.core.ScreenshotCapture
 import com.alicejump.okscripttoolkit.core.TemplateAssetDataService
+import com.alicejump.okscripttoolkit.core.TemplateEnumRevisionChangedException
 import com.alicejump.okscripttoolkit.core.TemplateImage
 import com.alicejump.okscripttoolkit.core.TemplatePublishPolicy
 import com.alicejump.okscripttoolkit.core.deleteAnnotationImage
@@ -136,17 +137,22 @@ private object UnifiedPublishController {
     }
 
     private fun publishTemplate(project: Project, template: TemplatePublishPlan, onComplete: () -> Unit) {
-        val data = project.service<TemplateAssetDataService>()
         ProgressManager.getInstance().run(object : Task.Backgroundable(project, publishingMessage("publish.templateProgress"), true) {
             private var validation: TemplatePublishPolicy.Validation = TemplatePublishPolicy.Validation.Ready
             override fun run(indicator: ProgressIndicator) {
+                if (template.reuseFor(project.service<OkProjectDataService>().rootPath()) == null) {
+                    validation = TemplatePublishPolicy.Validation.ProjectChanged
+                    return
+                }
+                val data = template.loadData(project)
                 indicator.text = assetMessage("templateAsset.exportProbeConfig")
                 validation = TemplatePublishFlow.validateBeforeWrite(project, template)
                 indicator.checkCanceled()
                 if (template.reuseFor(project.service<OkProjectDataService>().rootPath()) == null)
                     validation = TemplatePublishPolicy.Validation.ProjectChanged
                 if (validation != TemplatePublishPolicy.Validation.Ready) return
-                data.saveToAssets(template.target.toString(), template.enumFile != null, template.enumFile, template.format) { done, total ->
+                data.saveToAssets(template.target.toString(), template.enumFile != null, template.enumFile, template.format,
+                    expectedEnumRevision = template.expectedEnumRevision, enumClassName = template.enumClassName) { done, total ->
                     if (template.reuseFor(project.service<OkProjectDataService>().rootPath()) == null) indicator.cancel()
                     indicator.checkCanceled()
                     indicator.fraction = if (total > 0) done.toDouble() / total else 0.0
@@ -167,6 +173,12 @@ private object UnifiedPublishController {
                 onComplete()
             }
             override fun onThrowable(error: Throwable) {
+                if (error is TemplateEnumRevisionChangedException) {
+                    val next = TemplatePublishFlow.resumeAfterValidation(project, template,
+                        TemplatePublishPolicy.Validation.EnumChanged(error.file)) ?: return
+                    publishTemplate(project, next, onComplete)
+                    return
+                }
                 notify(project, publishingMessage("publish.templateFailed", error.message ?: error), NotificationType.ERROR)
             }
         })

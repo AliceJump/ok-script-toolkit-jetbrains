@@ -153,6 +153,7 @@ internal fun templateAnnotationShapes(data: CocoData, fileName: String): List<Un
 internal data class TemplateAnnotationSaveState(
     val sync: AnnotationSessionSyncState,
     val idRemap: AnnotationSaveIdRemap?,
+    val shapes: List<UnifiedShape>,
 )
 
 internal fun acceptTemplateAnnotationSave(
@@ -161,17 +162,20 @@ internal fun acceptTemplateAnnotationSave(
     revision: String?,
     history: List<UnifiedShape>,
     nextId: Int,
+    preview: List<UnifiedShape> = state.local.toUnifiedShapes(),
 ): TemplateAnnotationSaveState {
     val local = state.local.toUnifiedShapes()
     val onlyIdsChanged = local.size == saved.size && local.zip(saved).all { (before, after) -> before.copy(id = after.id) == after }
     if (!onlyIdsChanged) {
         // The writer preserves external edits to other images. A clean open session
         // for one of those images must follow that content, not accept its stale shapes.
-        return TemplateAnnotationSaveState(
-            reconcileAnnotationSession(AnnotationMergeMode.TEMPLATE, state, saved.toMergeShapes(), revision), null)
+        val reconciled = reconcileAnnotationSession(AnnotationMergeMode.TEMPLATE, state, saved.toMergeShapes(), revision)
+        return TemplateAnnotationSaveState(reconciled, null, reconciled.displayShapes.toUnifiedShapes())
     }
-    return TemplateAnnotationSaveState(acceptAnnotationSave(saved.toMergeShapes(), revision),
-        annotationSaveIdRemap(local, saved, history, nextId))
+    val remap = annotationSaveIdRemap(local, saved, history, nextId)
+    // A clean session may still display an unfinished drag/resize. Accept the
+    // committed disk content as its base while preserving that preview and gesture.
+    return TemplateAnnotationSaveState(acceptAnnotationSave(saved.toMergeShapes(), revision), remap, remap.shapes(preview))
 }
 
 private fun UnifiedShape.toMergeShape() = MergeShape(id, name, x, y, w, h)
@@ -575,7 +579,7 @@ class UnifiedAnnotationPanel(
         val templateEdits = dirty.filter { it.key.kind == AnnotationKind.TEMPLATE }.map { session ->
             val file = fileFor(session) ?: return "template:image"
             val size = templateData.readImageHeaderSize(file) ?: return "template:image"
-            CocoAnnotationEdit(file.name, size, session.shapes.map { it.name to intArrayOf(it.x, it.y, it.w, it.h) })
+            CocoAnnotationEdit(file.name, size, session.sync.local.map { it.name to intArrayOf(it.x, it.y, it.w, it.h) })
         }
         val rectEdits = dirty.filter { it.key.kind == AnnotationKind.RECT }.map { session ->
             val file = fileFor(session) ?: return "rect:image"
@@ -619,10 +623,10 @@ class UnifiedAnnotationPanel(
                 val snapshot = checkNotNull(templateSnapshot)
                 val canonical = templateAnnotationShapes(snapshot.data, open.key.file)
                 val accepted = acceptTemplateAnnotationSave(
-                    open.sync.copy(local = open.shapes.toMergeShapes(), dirty = open.dirty), canonical, snapshot.revision,
-                    transactions.flatMap { it.before + it.after }, open.nextId)
+                    open.sync.copy(dirty = open.dirty), canonical, snapshot.revision,
+                    transactions.flatMap { it.before + it.after }, open.nextId, preview = open.shapes)
                 open.sync = accepted.sync
-                open.shapes = accepted.sync.displayShapes.toUnifiedShapes().toMutableList()
+                open.shapes = accepted.shapes.toMutableList()
                 open.dirty = accepted.sync.dirty
                 val remap = accepted.idRemap
                 if (remap != null) {

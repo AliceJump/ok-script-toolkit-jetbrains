@@ -16,6 +16,8 @@ import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -68,6 +70,18 @@ internal fun splitWatchedFiles(folder: Path, enumerate: (Path) -> List<Path> = {
     }
 }
 
+internal data class RuntimeFileStamp(val modified: FileTime, val size: Long, val identity: String?)
+
+/** Compare every watched path, including additions/removals and replacement file identities. */
+internal fun runtimeFileStamps(files: Collection<Path>): Map<Path, RuntimeFileStamp?> = files.associate { file ->
+    file.toAbsolutePath().normalize() to try {
+        val attributes = Files.readAttributes(file, BasicFileAttributes::class.java)
+        RuntimeFileStamp(attributes.lastModifiedTime(), attributes.size(), attributes.fileKey()?.toString())
+    } catch (_: NoSuchFileException) {
+        null // A file removed after enumeration must differ from its last successful snapshot.
+    }
+}
+
 data class LangNode(val value: String, val type: String)
 data class LangEntry(val module: String, val key: String, val locales: Map<String, LangNode>)
 data class FeatureTemplate(
@@ -91,13 +105,12 @@ class OkProjectDataService(private val project: Project) {
         val poDomains: Map<String, Map<String, Map<String, LangNode>>>,
         val features: Map<String, FeatureTemplate>,
         val effects: Map<String, EffectEntry>,
-        val stamp: Long,
+        val fileStamps: Map<Path, RuntimeFileStamp?>?,
         val settingsStamp: Long,
     )
 
     @Volatile
-    private var snapshot = Snapshot(emptyMap(), emptyMap(), emptyMap(), emptyMap(), -1L, -1L)
-    private val fileStamps = ConcurrentHashMap<Path, Long>()
+    private var snapshot = Snapshot(emptyMap(), emptyMap(), emptyMap(), emptyMap(), null, -1L)
     private val lastRefreshAttempt = AtomicLong(0L)
     private val splitLoadDiagnostics = ConcurrentHashMap<Path, String>()
 
@@ -293,9 +306,9 @@ class OkProjectDataService(private val project: Project) {
         val root = rootPath() ?: return
         val settings = settings()
         val allFiles = watchedFiles(root, settings)
-        val stamp = allFiles.maxOfOrNull(::fileStamp) ?: 0L
+        val fileStamps = runtimeFileStamps(allFiles)
         val settingsStamp = settings.stateModificationCount
-        if (!force && stamp == snapshot.stamp && settingsStamp == snapshot.settingsStamp) return
+        if (!force && fileStamps == snapshot.fileStamps && settingsStamp == snapshot.settingsStamp) return
 
         val modules = loadLangModules(root.resolve(settings.langDirectory()))
         val po = if (settings.enablePoData()) {
@@ -305,14 +318,14 @@ class OkProjectDataService(private val project: Project) {
         }
         val features = loadFeatures(root)
         val effects = loadEffects(resolve(root, settings.effectsFile()))
-        snapshot = Snapshot(modules, po, features, effects, stamp, settingsStamp)
+        snapshot = Snapshot(modules, po, features, effects, fileStamps, settingsStamp)
     }
 
     @Synchronized
     fun invalidate() {
         okTemplateCocoCache.clear()
         okTemplateCocoMissCache.clear()
-        snapshot = snapshot.copy(stamp = -1L)
+        snapshot = snapshot.copy(fileStamps = null)
     }
 
     private fun current(): Snapshot {
@@ -320,7 +333,7 @@ class OkProjectDataService(private val project: Project) {
         // 300ms 节流避免每个按键触发一轮全量目录遍历。
         val now = System.currentTimeMillis()
         val last = lastRefreshAttempt.get()
-        if (snapshot.stamp != -1L && now - last < SCAN_THROTTLE_MS) return snapshot
+        if (snapshot.fileStamps != null && now - last < SCAN_THROTTLE_MS) return snapshot
         if (lastRefreshAttempt.compareAndSet(last, now)) refresh()
         return snapshot
     }
@@ -350,14 +363,6 @@ class OkProjectDataService(private val project: Project) {
         if (!dir.isDirectory()) return
         Files.walk(dir).use { stream -> stream.filter { it.isRegularFile() && accept(it) }.forEach(out::add) }
     }
-
-    private fun fileStamp(file: Path): Long = fileStamps.compute(file) { _, old ->
-        try {
-            Files.getLastModifiedTime(file).toMillis() xor Files.size(file)
-        } catch (_: Exception) {
-            old ?: 0L
-        }
-    } ?: 0L
 
     private fun loadLangModules(dir: Path): Map<String, Map<String, Map<String, LangNode>>> {
         if (!dir.isDirectory()) return emptyMap()

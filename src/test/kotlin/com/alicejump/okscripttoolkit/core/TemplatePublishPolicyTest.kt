@@ -164,4 +164,47 @@ class TemplatePublishPolicyTest {
         assertEquals(first.toRealPath(), assertIs<TemplatePublishPolicy.PackedWarning.ActiveSplit>(initial.warning).identity)
         assertEquals(second.toRealPath(), assertIs<TemplatePublishPolicy.PackedWarning.ActiveSplit>(changed.warning).identity)
     }
+
+    @Test
+    fun `enum outputs cannot overlap either active Split source in either export format`() {
+        val root = TestTmp.create("template-publish-enum-source-conflict").toPath()
+        for (format in TemplateExportFormat.entries) for (target in listOf("assets", "ok_tasks/assets")) {
+            for (source in listOf("assets/templates", "ok_tasks/assets/templates")) {
+                val rejected = assertIs<TemplatePublishPolicy.Validation.EnumSplitConflict>(
+                    TemplatePublishPolicy.validate(root, target, format, WindowConfig(),
+                        enumFile = root.resolve(source).resolve("Labels.py")))
+                assertEquals(root.resolve(source), rejected.folder)
+            }
+        }
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, WindowConfig(templateFolderDeclared = true),
+                enumFile = root.resolve("assets/templates/Labels.py")), "an explicitly disabled main directory is not active")
+        assertIs<TemplatePublishPolicy.Validation.EnumSplitConflict>(
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, null,
+                enumFile = root.resolve("ok_tasks/assets/templates/Labels.py")), "custom remains active when the main probe fails")
+        assertIs<TemplatePublishPolicy.Validation.EnumSplitConflict>(
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, null,
+                enumFile = root.resolve("assets/templates/Labels.py")), "an unknown main configuration still protects its default Split folder")
+        assertIs<TemplatePublishPolicy.Validation.EnumSplitConflict>(
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED,
+                WindowConfig(templateFolder = "Labels.py/templates", templateFolderDeclared = true), enumFile = root.resolve("Labels.py")),
+            "an enum file must not become an ancestor of the active folder")
+    }
+
+    @Test
+    fun `enum conflict checks resolve aliases of both the enum and configured source`() {
+        val root = TestTmp.create("template-publish-enum-alias").toPath()
+        val actual = Files.createDirectories(root.resolve("runtime"))
+        val alias = runCatching { Files.createSymbolicLink(root.resolve("alias"), actual) }.getOrNull() ?: return
+        val config = WindowConfig(templateFolder = "runtime", templateFolderDeclared = true)
+        assertIs<TemplatePublishPolicy.Validation.EnumSplitConflict>(
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, config,
+                enumFile = alias.resolve("missing/Labels.py")), "missing descendants must still resolve the existing alias")
+        assertIs<TemplatePublishPolicy.Validation.EnumSplitConflict>(
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED,
+                WindowConfig(templateFolder = "alias", templateFolderDeclared = true), enumFile = actual.resolve("Labels.py")))
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, config,
+                enumFile = root.resolve("runtime-other/Labels.py")), "similar text prefixes are separate paths")
+    }
 }

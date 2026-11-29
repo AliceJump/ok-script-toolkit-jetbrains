@@ -1,5 +1,7 @@
 package com.alicejump.okscripttoolkit.core
 
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 
 /** Publishing is limited to the two offered asset targets; runtime configuration is never rewritten. */
@@ -16,11 +18,27 @@ internal object TemplatePublishPolicy {
         data class SplitUnavailable(val folder: Path?, val unknownConfig: Boolean) : Validation
         data class InvalidPackedSource(val warning: PackedWarning.InvalidSplit) : Validation
         data class ConfirmPacked(val warning: PackedWarning) : Validation
+        data class EnumSplitConflict(val folder: Path) : Validation
+        data class InvalidEnumPath(val file: Path) : Validation
+        data class EnumChanged(val file: Path) : Validation
     }
 
     /** Re-evaluate the current configuration and source; acknowledgements apply only to the same warning. */
     fun validate(root: Path, targetName: String, format: TemplateExportFormat, config: WindowConfig?,
-                 confirmed: Set<PackedWarning> = emptySet()): Validation {
+                 confirmed: Set<PackedWarning> = emptySet(), enumFile: Path? = null): Validation {
+        if (enumFile != null) {
+            if (!isPathInsideRoot(root.toString(), enumFile.toString())) return Validation.InvalidEnumPath(enumFile)
+            try {
+                val enumPath = physicalPath(enumFile)
+                val mainFolder = if (config == null) root.resolve("assets/templates") else splitFolder(root, "assets", config)
+                for (folder in listOfNotNull(mainFolder, splitFolder(root, "ok_tasks/assets", config))) {
+                    val splitPath = physicalPath(folder)
+                    if (enumPath.startsWith(splitPath) || splitPath.startsWith(enumPath)) return Validation.EnumSplitConflict(folder)
+                }
+            } catch (_: Exception) {
+                return Validation.InvalidEnumPath(enumFile)
+            }
+        }
         if (format == TemplateExportFormat.SPLIT) {
             return if (acceptsSplit(root, targetName, config)) Validation.Ready else
                 Validation.SplitUnavailable(splitFolder(root, targetName, config), unknownConfig(targetName, config))
@@ -32,6 +50,13 @@ internal object TemplatePublishPolicy {
             else prior == warning
         }
         return if (accepted) Validation.Ready else Validation.ConfirmPacked(warning)
+    }
+
+    private fun physicalPath(value: Path): Path {
+        val absolute = value.toAbsolutePath().normalize()
+        if (Files.exists(absolute, NOFOLLOW_LINKS)) return absolute.toRealPath()
+        val parent = absolute.parent ?: return absolute
+        return physicalPath(parent).resolve(absolute.fileName)
     }
 
     fun unknownConfig(targetName: String, config: WindowConfig?): Boolean =

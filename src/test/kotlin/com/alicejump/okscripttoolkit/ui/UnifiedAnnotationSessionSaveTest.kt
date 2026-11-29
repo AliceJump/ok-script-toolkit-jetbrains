@@ -215,4 +215,110 @@ class UnifiedAnnotationSessionSaveTest {
             "the retained undo snapshot keeps its geometry while following the canonical identity")
         assertEquals(saved.revision, accepted.sync.revision)
     }
+
+    @Test
+    fun `another image save and undo preserve an unfinished drag or resize across disk id changes`() {
+        for (gesture in listOf("drag", "resize")) {
+            val root = TestTmp.create("annotation-session-preview-$gesture").toPath()
+            val folder = Files.createDirectories(root.resolve("ok_templates"))
+            for (file in listOf("a.png", "b.png")) {
+                assertTrue(ImageIO.write(BufferedImage(20, 12, BufferedImage.TYPE_INT_RGB), "png", folder.resolve(file).toFile()))
+            }
+            fun edit(file: String, x: Int, y: Int = 3, w: Int = 4, h: Int = 4) =
+                CocoAnnotationEdit(file, 20 to 12, listOf(file to intArrayOf(x, y, w, h)))
+            val writer = CocoAnnotationData().also { it.load(root.toString(), "ok_templates") }
+            assertTrue(writer.saveAnnotationEdits(listOf(edit("a.png", 2), edit("b.png", 7))))
+            val initial = writer.annotationSnapshot()
+            val committed = templateAnnotationShapes(initial.data, "b.png").single()
+            var sync = acceptAnnotationSave(mergeShapes(listOf(committed)), initial.revision)
+            var preview = listOf(if (gesture == "drag") committed.copy(x = 9) else committed.copy(w = 6, h = 5))
+            var historyBefore = listOf(committed.copy(x = 6))
+            var historyAfter = listOf(committed)
+            var selectedId = committed.id
+            var gestureId = committed.id
+            var gestureOriginal = committed
+            var nextId = 10
+            val external = CocoAnnotationData().also { it.load(root.toString(), "ok_templates") }
+
+            // A changes and is then undone while B's mouse gesture has not been
+            // released. An id-only external rewrite makes the remapping observable.
+            for (aX in listOf(3, 2)) {
+                assertTrue(external.saveAnnotationEdits(listOf(edit("b.png", 7))))
+                assertTrue(writer.saveAnnotationEdits(listOf(edit("a.png", aX))))
+                val saved = writer.annotationSnapshot()
+                val canonical = templateAnnotationShapes(saved.data, "b.png")
+                val accepted = acceptTemplateAnnotationSave(sync, canonical, saved.revision,
+                    historyBefore + historyAfter, nextId, preview)
+                val remap = assertNotNull(accepted.idRemap,
+                    "an unfinished $gesture is not an external content change and must not clear history or applySession")
+                assertNotEquals(gestureId, canonical.single().id)
+                selectedId = remap.id(selectedId)
+                gestureId = remap.id(gestureId)
+                gestureOriginal = remap.shape(gestureOriginal)
+                historyBefore = remap.shapes(historyBefore)
+                historyAfter = remap.shapes(historyAfter)
+                preview = accepted.shapes
+                sync = accepted.sync
+                nextId = remap.nextId
+
+                val continued = if (gesture == "drag") gestureOriginal.copy(x = gestureOriginal.x + 2)
+                    else gestureOriginal.copy(w = gestureOriginal.w + 2, h = gestureOriginal.h + 1)
+                assertEquals(listOf(continued), preview, "the visible preview survives until mouse release")
+                assertEquals(preview.single().id, selectedId, "selection follows the persisted id")
+                assertEquals(preview.single().id, gestureId, "drag/resize references still point at the preview")
+                assertEquals(canonical.single(), gestureOriginal, "the gesture origin remains the committed geometry")
+                assertEquals(6, historyBefore.single().x, "earlier undo geometry is preserved")
+                assertEquals(canonical, historyAfter)
+                assertFalse(sync.dirty, "the still-unreleased preview is not a committed edit")
+                assertEquals(mergeShapes(canonical), sync.local)
+                assertEquals(mergeShapes(canonical), sync.base)
+                assertNotEquals(mergeShapes(preview), sync.local)
+                assertEquals(7, templateAnnotationShapes(saved.data, "b.png").single().x)
+                assertEquals(4, templateAnnotationShapes(saved.data, "b.png").single().w)
+            }
+
+            // Releasing B now commits the surviving gesture as one ordinary edit.
+            val released = sync.copy(local = mergeShapes(preview), dirty = true)
+            val shape = released.local.single()
+            assertTrue(writer.saveAnnotationEdits(listOf(edit("b.png", shape.x, shape.y, shape.w, shape.h))))
+            val saved = writer.annotationSnapshot()
+            val canonical = templateAnnotationShapes(saved.data, "b.png")
+            val accepted = acceptTemplateAnnotationSave(released, canonical, saved.revision,
+                listOf(gestureOriginal) + preview, nextId, preview)
+            val remap = assertNotNull(accepted.idRemap)
+            assertEquals(canonical, accepted.shapes)
+            assertEquals(canonical.single().id, remap.id(selectedId))
+            val undo = remap.shape(gestureOriginal)
+            assertEquals(7, undo.x)
+            assertEquals(4, undo.w, "undo still has the pre-gesture rectangle after the gesture is finally saved")
+        }
+    }
+
+    @Test
+    fun `real external content changes reconcile against committed shapes even when they match the preview`() {
+        for (externalX in listOf(8, 9)) {
+            val root = TestTmp.create("annotation-session-preview-external").toPath()
+            Files.createDirectories(root.resolve("ok_templates"))
+            fun edit(file: String, x: Int) = CocoAnnotationEdit(file, 20 to 12, listOf(file to intArrayOf(x, 3, 4, 4)))
+            val writer = CocoAnnotationData().also { it.load(root.toString(), "ok_templates") }
+            assertTrue(writer.saveAnnotationEdits(listOf(edit("a.png", 2), edit("b.png", 7))))
+            val initial = writer.annotationSnapshot()
+            val committed = templateAnnotationShapes(initial.data, "b.png")
+            val sync = acceptAnnotationSave(mergeShapes(committed), initial.revision)
+            val preview = committed.map { it.copy(x = 9) }
+            val external = CocoAnnotationData().also { it.load(root.toString(), "ok_templates") }
+            assertTrue(external.saveAnnotationEdits(listOf(edit("b.png", externalX))))
+            assertTrue(writer.saveAnnotationEdits(listOf(edit("a.png", 3))))
+            val saved = writer.annotationSnapshot()
+            val canonical = templateAnnotationShapes(saved.data, "b.png")
+            val accepted = acceptTemplateAnnotationSave(sync, canonical, saved.revision, committed, 10, preview)
+            assertNull(accepted.idRemap,
+                "real source edits must reconcile and cancel the old gesture, even if they happen to equal its preview")
+            assertEquals(canonical, accepted.shapes)
+            assertEquals(externalX, accepted.shapes.single().x)
+            assertEquals(mergeShapes(canonical), accepted.sync.local)
+            assertEquals(saved.revision, accepted.sync.revision)
+            assertFalse(accepted.sync.dirty)
+        }
+    }
 }

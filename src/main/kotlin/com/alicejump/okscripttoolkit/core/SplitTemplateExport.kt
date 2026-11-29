@@ -4,17 +4,10 @@ import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import com.fasterxml.jackson.databind.ObjectMapper
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
-import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
-import java.nio.file.NoSuchFileException
 import java.nio.file.Path
-import java.nio.file.StandardOpenOption.CREATE_NEW
-import java.nio.file.StandardOpenOption.WRITE
-import java.nio.file.attribute.BasicFileAttributes
-import java.nio.file.attribute.FileTime
 import java.util.Locale
-import java.util.UUID
 import javax.imageio.ImageIO
 
 enum class TemplateExportFormat { PACKED, SPLIT }
@@ -73,11 +66,15 @@ object SplitTemplateFormat {
 
 /** Native ok-script Split output, staged before any published file is replaced. */
 object SplitTemplateExport {
-    private data class FileStamp(val key: Any?, val modified: FileTime, val size: Long)
-    private data class Move(
-        val target: Path, val staged: Path?, val backup: Path, val originalStamp: FileStamp?,
-        var backedUp: Boolean = false, var installedStamp: FileStamp? = null,
-    )
+    fun export(
+        data: CocoData,
+        sourceFolder: Path,
+        targetFolder: Path,
+        sourceText: String? = null,
+        enumFile: Path? = null,
+        writeEnum: ((Path, List<String>) -> Unit)? = null,
+        onProgress: (Int, Int) -> Unit = { _, _ -> },
+    ): Unit = export(data, sourceFolder, targetFolder, sourceText, enumFile, writeEnum, null, onProgress)
 
     fun export(
         data: CocoData,
@@ -86,6 +83,7 @@ object SplitTemplateExport {
         sourceText: String? = null,
         enumFile: Path? = null,
         writeEnum: ((Path, List<String>) -> Unit)? = null,
+        expectedEnumRevision: TemplateFileRevision?,
         onProgress: (Int, Int) -> Unit = { _, _ -> },
     ): Unit = TemplateExportLocks.withResources(targetFolder, enumFile, listOf(targetFolder.resolve("templates"))) {
         val source = physicalPath(sourceFolder)
@@ -98,16 +96,18 @@ object SplitTemplateExport {
             message("templateAsset.splitEnumPathInvalid")
         }
         val existing = existingFiles(output)
-        val existingStamps = existing.associateWith { stamp(output.resolve(it)) }
-        val originalEnumStamp = if (enumTarget != null && writeEnum != null) stamp(enumTarget) else null
+        val existingRevisions = existing.associateWith { readTemplateFileRevision(output.resolve(it)) }
+        val originalEnumRevision = if (enumTarget != null && writeEnum != null) expectedEnumRevision ?: readTemplateFileRevision(enumTarget) else null
+        if (enumTarget != null && originalEnumRevision != null) requireEnumRevision(enumTarget, originalEnumRevision)
         val rawBoxes = sourceBboxes(sourceText, data)
         val images = data.images.associateBy { it.id }
         val categories = data.categories.associate { it.id to it.name }
         onProgress(0, data.annotations.size)
-        Files.createDirectories(output.parent)
-        val stage = Files.createTempDirectory(output.parent, ".ok-toolkit-split-")
+        Files.createDirectories(output)
+        val stage = Files.createTempDirectory(output, ".ok-toolkit-split-")
         var enumStage: Path? = null
         var preserve = false
+        val workspaces = linkedMapOf<Path, Path>()
         try {
             val rendered = Files.createDirectory(stage.resolve("new"))
             val seen = linkedMapOf<String, String>()
@@ -172,70 +172,39 @@ object SplitTemplateExport {
             }
             onProgress(data.annotations.size, data.annotations.size)
             // Revalidate before committing in case another editor added an unrelated file.
-            require(existingFiles(output) == existing && existing.all { stamp(output.resolve(it)) == existingStamps[it] } &&
-                (enumTarget == null || stagedEnum == null || stamp(enumTarget) == originalEnumStamp)) {
+            require(existingFiles(output) == existing && existing.all { readTemplateFileRevision(output.resolve(it)) == existingRevisions[it] }) {
                 message("templateAsset.splitOutputChanged")
             }
+            if (enumTarget != null && originalEnumRevision != null) requireEnumRevision(enumTarget, originalEnumRevision)
             Files.createDirectories(output)
-            val moves = mutableListOf<Move>()
+            val moves = mutableListOf<TemplateFileMove>()
+            val changed = { IllegalStateException(message("templateAsset.splitOutputChanged")) }
             val newFiles = seen.values.toSet()
             for (filename in existing) if (filename !in newFiles) {
-                moves += Move(output.resolve(filename), null, stage.resolve("old").resolve(filename), existingStamps[filename])
+                moves += TemplateFileMove(output.resolve(filename), null, stage.resolve("old").resolve(filename), existingRevisions.getValue(filename), changed)
             }
             for (filename in newFiles) {
-                moves += Move(output.resolve(filename), rendered.resolve(filename), stage.resolve("old").resolve(filename), existingStamps[filename])
+                moves += TemplateFileMove(output.resolve(filename), rendered.resolve(filename), stage.resolve("old").resolve(filename),
+                    existingRevisions[filename] ?: TemplateFileRevision.Missing, changed)
             }
             if (enumTarget != null && stagedEnum != null) {
-                moves += Move(enumTarget, stagedEnum, enumStage!!.resolve("old").resolve(enumTarget.fileName), originalEnumStamp)
+                moves += TemplateFileMove(enumTarget, stagedEnum, enumStage!!.resolve("old").resolve(enumTarget.fileName), originalEnumRevision!!,
+                    { TemplateEnumRevisionChangedException(enumTarget) })
             }
+            // Every target filesystem must support safe install and restoration before any old file moves.
+            for (move in moves) workspaces.getOrPut(move.destination.parent) { prepareTemplateFileWorkspace(move.destination.parent) }
             try {
                 for (move in moves) {
-                    val currentStamp = stamp(move.target)
-                    require(currentStamp == move.originalStamp) { message("templateAsset.splitOutputChanged") }
-                    if (currentStamp != null) {
-                        Files.createDirectories(move.backup.parent)
-                        Files.move(move.target, move.backup)
-                        move.backedUp = true
-                    }
-                    if (move.staged != null) {
-                        // Create in the destination directory so Windows inherits its ACLs.
-                        val temporary = move.target.resolveSibling(".ok-toolkit-install-${UUID.randomUUID()}.tmp")
-                        var created = false
-                        try {
-                            Files.newOutputStream(temporary, CREATE_NEW, WRITE).use { output ->
-                                created = true
-                                Files.copy(move.staged, output)
-                            }
-                            val installedStamp = checkNotNull(stamp(temporary))
-                            // createLink is exclusive even when another process creates the destination now.
-                            linkSplitFileWithoutReplacing(temporary, move.target)
-                            move.installedStamp = installedStamp
-                        } finally {
-                            if (created) Files.deleteIfExists(temporary)
-                        }
-                    }
+                    commitTemplateFile(move, workspaces.getValue(move.destination.parent))
                 }
             } catch (error: Throwable) {
                 val failures = mutableListOf<Throwable>()
                 for (move in moves.asReversed()) try {
-                    if (move.installedStamp != null) {
-                        val currentStamp = stamp(move.target)
-                        if (currentStamp != null) {
-                            require(currentStamp == move.installedStamp && Files.mismatch(move.target, move.staged!!) == -1L) {
-                                message("templateAsset.splitOutputChanged")
-                            }
-                            Files.delete(move.target)
-                        }
-                    }
-                    if (move.backedUp) {
-                        // Never replace an external file while restoring the old version.
-                        linkSplitFileWithoutReplacing(move.backup, move.target)
-                        Files.delete(move.backup)
-                    }
+                    rollbackTemplateFile(move, workspaces.getValue(move.destination.parent))
                 } catch (rollbackError: Throwable) { failures += rollbackError }
                 if (failures.isNotEmpty()) {
                     preserve = true
-                    throw IllegalStateException(message("templateAsset.splitRollbackFailed", listOfNotNull(stage, enumStage).joinToString(", ")), error)
+                    throw IllegalStateException(message("templateAsset.splitRollbackFailed", (listOfNotNull(stage, enumStage) + workspaces.values).joinToString(", ")), error)
                         .also { failure -> failures.forEach(failure::addSuppressed) }
                 }
                 throw error
@@ -244,6 +213,7 @@ object SplitTemplateExport {
             if (!preserve) {
                 stage.toFile().deleteRecursively()
                 enumStage?.toFile()?.deleteRecursively()
+                workspaces.values.forEach { it.toFile().deleteRecursively() }
             }
         }
     }
@@ -259,13 +229,6 @@ object SplitTemplateExport {
                 file.fileName.toString()
             }.sorted().toList()
         }
-    }
-
-    private fun stamp(file: Path): FileStamp? {
-        val attributes = try { Files.readAttributes(file, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
-        catch (_: NoSuchFileException) { return null }
-        require(attributes.isRegularFile) { message("templateAsset.splitInvalidFile", file) }
-        return FileStamp(attributes.fileKey(), attributes.lastModifiedTime(), attributes.size())
     }
 
     /** Keep decimal coordinates from the loaded source only while the in-memory row still matches it. */
@@ -286,10 +249,7 @@ object SplitTemplateExport {
 
 /** Install or restore a completed file without a check-then-rename replacement window. */
 internal fun linkSplitFileWithoutReplacing(source: Path, target: Path) {
-    try { Files.createLink(target, source) }
-    catch (error: FileAlreadyExistsException) {
-        throw IllegalStateException(message("templateAsset.splitOutputChanged"), error)
-    }
+    linkTemplateFileWithoutReplacing(source, target) { IllegalStateException(message("templateAsset.splitOutputChanged")) }
 }
 
 private fun physicalPath(value: Path): Path {
