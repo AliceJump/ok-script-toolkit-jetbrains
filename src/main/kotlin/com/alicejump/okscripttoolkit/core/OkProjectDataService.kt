@@ -251,9 +251,11 @@ class OkProjectDataService(private val project: Project) {
 
     private fun runtimeTemplateSources(root: Path): List<RuntimeTemplateSources.Source> {
         val files = cocoFeatureFiles()
-        val config = probedWindow?.takeIf { it.first == root.toString() }?.second
+        val probe = probedWindow?.takeIf { it.first == root.toString() }
+        val config = probe?.second
         return RuntimeTemplateSources.resolve(root, files, config?.templateFolder, config?.templateFolderDeclared == true,
-            cocoFeaturePlan().preferred, folderResolved = config?.templateFolderResolved != false)
+            // A completed null result is unknown; only the initial pending probe may use the default.
+            cocoFeaturePlan().preferred, folderResolved = probe == null || config?.templateFolderResolved == true)
     }
 
     fun splitTemplateFolders(): List<Path> {
@@ -278,12 +280,12 @@ class OkProjectDataService(private val project: Project) {
         if (cocoProbes.request(root, force, probedWindow?.first)) startCocoFeatureProbe(root)
     }
 
-    private fun startCocoFeatureProbe(root: String) {
+    private fun startCocoFeatureProbe(root: String, probe: (String) -> WindowConfig? = { projectRoot ->
+        val pythonPath = ScreenshotCapture.detectPythonPath(projectRoot, project)
+        ScreenshotCapture(project).probeWindowConfig(projectRoot, pythonPath)
+    }): CompletableFuture<WindowConfig?> =
         CompletableFuture.supplyAsync {
-            runCatching {
-                val pythonPath = ScreenshotCapture.detectPythonPath(root, project)
-                ScreenshotCapture(project).probeWindowConfig(root, pythonPath)
-            }.getOrNull()
+            runCatching { probe(root) }.getOrNull()
         }.whenComplete { config, _ ->
             val currentRoot = !project.isDisposed && rootPath()?.toString() == root
             if (currentRoot) probedWindow = root to config
@@ -300,7 +302,6 @@ class OkProjectDataService(private val project: Project) {
             }
             if (nextRoot != null) startCocoFeatureProbe(nextRoot)
         }
-    }
 
     @Synchronized
     fun refresh(force: Boolean = false) {
