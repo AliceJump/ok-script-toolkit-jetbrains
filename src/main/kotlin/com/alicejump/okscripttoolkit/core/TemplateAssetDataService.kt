@@ -58,6 +58,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
     }
 
     /**
+     * Split 导出交由 [SplitTemplateExport]；API 默认保留旧打包格式以兼容现有调用。
      * saveToAssets 打包导出（对齐 VSCode 版与 ok-script FeatureSet.compress_coco 语义）：
      * 只处理有标注图片 -> 按原始尺寸分组 -> 组内 bbox 互不重叠的原图共享同一页
      * 画布（原坐标粘贴）-> 每页输出 images/<n>.png -> 重写 target/coco_annotations.json
@@ -68,6 +69,19 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         targetFolder: String,
         generateEnum: Boolean,
         enumPath: String?,
+        format: TemplateExportFormat = TemplateExportFormat.PACKED,
+        onProgress: (Int, Int) -> Unit,
+    ) = saveToAssets(targetFolder, generateEnum, enumPath, format, expectedEnumRevision = null, onProgress = onProgress)
+
+    fun saveToAssets(
+        targetFolder: String,
+        generateEnum: Boolean,
+        enumPath: String?,
+        format: TemplateExportFormat,
+        expectedEnumRevision: TemplateFileRevision?,
+        enumClassName: String? = null,
+        beforeCommit: () -> Unit = {},
+        reservation: TemplateExportReservation? = null,
         onProgress: (Int, Int) -> Unit,
     ) {
         check(readErrors.isEmpty()) { OkScriptToolkitBundle.message("templateAsset.sourceInvalid") }
@@ -89,7 +103,55 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             }
         }
 
-        val targetImagesDir = Paths.get(targetFolder, "images")
+        if (format == TemplateExportFormat.SPLIT) {
+            require(isPathInsideRoot(projectDir, Paths.get(targetFolder, "templates").toString())) {
+                OkScriptToolkitBundle.message("templateAsset.splitSourceOverlap")
+            }
+            try {
+                SplitTemplateExport.export(
+                    cocoData, checkNotNull(templateFolder), Paths.get(targetFolder), revision,
+                    enumFile?.let(Paths::get),
+                    { staged, labels -> generateLabelEnum(staged.toString(), labels, enumFile!!, enumClassName) },
+                    expectedEnumRevision = expectedEnumRevision,
+                    beforeCommit = beforeCommit,
+                    reservation = reservation,
+                    onProgress = onProgress,
+                )
+            } catch (published: PublishedTemplateBackupsChangedException) {
+                AnnotationDataChanges.notify(Paths.get(targetFolder, "templates"))
+                throw published
+            }
+            AnnotationDataChanges.notify(Paths.get(targetFolder, "templates"))
+            return
+        }
+
+        TemplateExportLocks.withResources(Paths.get(targetFolder), enumFile?.let(Paths::get), reservation = reservation) {
+            val enumTarget = enumFile?.let(Paths::get)
+            val originalEnumRevision = enumTarget?.let { expectedEnumRevision ?: readTemplateFileRevision(it) }
+            if (enumTarget != null && originalEnumRevision != null) requireEnumRevision(enumTarget, originalEnumRevision)
+            savePackedToAssets(targetFolder, enumFile, originalEnumRevision, enumClassName, beforeCommit, onProgress)
+        }
+    }
+
+    private fun savePackedToAssets(targetFolder: String, enumFile: String?, originalEnumRevision: TemplateFileRevision?, enumClassName: String?, beforeCommit: () -> Unit, onProgress: (Int, Int) -> Unit) {
+        val requestedTarget = Paths.get(targetFolder)
+        val requestedImages = requestedTarget.resolve("images")
+        val requestedEnum = enumFile?.let(Paths::get)
+        val targetDir = resolveTemplatePhysicalPath(requestedTarget)
+        val targetImagesDir = targetDir.resolve("images")
+        val enumTarget = requestedEnum?.let(::resolveTemplatePhysicalPath)
+        val physicalImages = resolveTemplatePhysicalPath(targetImagesDir)
+        val enumRelativeInImages = enumTarget
+            ?.takeIf { it != physicalImages && it.startsWith(physicalImages) }?.let(physicalImages::relativize)
+        val enumInImages = enumRelativeInImages != null
+        fun requireMovableImages() {
+            require(!enumInImages || !templateDirectoryIsLink(targetImagesDir)) {
+                OkScriptToolkitBundle.message("templateAsset.exportLinkedImagesEnum", targetImagesDir)
+            }
+            val movingLink = requestedEnum?.let { templatePathLinkInside(it, physicalImages) }
+            require(movingLink == null) { OkScriptToolkitBundle.message("templateAsset.exportEnumInternalLink", movingLink!!) }
+        }
+        requireMovableImages()
 
         // 1. 只处理有标注的图片
         val annotatedImages = cocoData.images.filter { img ->
@@ -172,11 +234,12 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         }
 
         // 图片与 COCO 写进目标目录内；枚举稍后在其目标目录所在卷单独暂存。
-        val targetDir = Paths.get(targetFolder)
         Files.createDirectories(targetDir)
         val stagingRoot = Files.createTempDirectory(targetDir, ".ok-toolkit-export-")
         val stagedImagesDir = stagingRoot.resolve("images")
         var enumStagingRoot: Path? = null
+        var enumWorkspace: Path? = null
+        var protectedEnum: TemplateFileMove? = null
         var preserveStaging = false
         try {
         Files.createDirectories(stagedImagesDir)
@@ -230,14 +293,11 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         val stagedCoco = stagingRoot.resolve("coco_annotations.json")
         JSON.writerWithDefaultPrettyPrinter().writeValue(stagedCoco.toFile(), serializeCoco(croppedCoco))
 
-        val enumTarget = enumFile?.let { Paths.get(it) }
-        val enumInImages = enumTarget?.toAbsolutePath()?.normalize()
-            ?.startsWith(targetImagesDir.toAbsolutePath().normalize()) == true
         var stagedEnum: Path? = null
         if (enumFile != null) {
             val labels = croppedCoco.categories.map { it.name }.sorted()
             stagedEnum = if (enumInImages) {
-                stagedImagesDir.resolve(targetImagesDir.toAbsolutePath().normalize().relativize(enumTarget!!.toAbsolutePath().normalize()))
+                stagedImagesDir.resolve(enumRelativeInImages!!)
             } else {
                 // enumTarget 可能位于另一卷；临时文件与旧版备份都放到它的父目录。
                 val enumParent = enumTarget!!.toAbsolutePath().normalize().parent
@@ -245,63 +305,116 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
                 enumStagingRoot = Files.createTempDirectory(enumParent, ".ok-toolkit-enum-")
                 enumStagingRoot!!.resolve("new").resolve(enumTarget.fileName)
             }
-            generateLabelEnum(stagedEnum.toString(), labels, enumFile)
+            generateLabelEnum(stagedEnum.toString(), labels, enumFile, enumClassName)
         }
 
         // UI 的进度回调会检查取消；最后一次回调后仍可能在生成 COCO/枚举期间取消。
         onProgress(completed, total)
 
         // 备份旧产物再逐项替换；任何提交错误都逆序恢复。提交开始后不再检查取消。
+        if (enumTarget != null && originalEnumRevision != null) requireEnumRevision(enumTarget, originalEnumRevision)
         data class ExportMove(
             val destination: Path,
             val staged: Path,
             val backup: Path,
             var hadOriginal: Boolean = false,
             var installed: Boolean = false,
+            val protectedFile: TemplateFileMove? = null,
         )
         val moves = mutableListOf(
             ExportMove(targetImagesDir, stagedImagesDir, stagingRoot.resolve("old-images")),
             ExportMove(cocoTarget, stagedCoco, stagingRoot.resolve("old-coco.json")),
         )
         if (enumTarget != null && stagedEnum != null && !enumInImages) {
-            moves.add(ExportMove(enumTarget, stagedEnum, enumStagingRoot!!.resolve("old").resolve(enumTarget.fileName)))
+            val backup = enumStagingRoot!!.resolve("old").resolve(enumTarget.fileName)
+            enumWorkspace = prepareTemplateFileWorkspace(enumTarget.toAbsolutePath().parent)
+            if (originalEnumRevision != TemplateFileRevision.Missing) probeTemplateFileRestoration(enumTarget, enumWorkspace)
+            protectedEnum = TemplateFileMove(
+                enumTarget, stagedEnum, backup, originalEnumRevision!!, { TemplateEnumRevisionChangedException(enumTarget) },
+            )
+            prepareTemplateFileMove(protectedEnum, enumWorkspace)
+            moves.add(ExportMove(enumTarget, stagedEnum, backup, protectedFile = protectedEnum))
+        }
+        for (move in moves) {
+            move.destination.parent?.let { Files.createDirectories(it) }
+            Files.createDirectories(move.backup.parent)
+        }
+        beforeCommit()
+        check(resolveTemplatePhysicalPath(requestedTarget) == targetDir && resolveTemplatePhysicalPath(requestedImages) == physicalImages) {
+            OkScriptToolkitBundle.message("templateAsset.exportOptionsChanged")
+        }
+        if (requestedEnum != null && resolveTemplatePhysicalPath(requestedEnum) != enumTarget) throw TemplateEnumRevisionChangedException(requestedEnum)
+        requireMovableImages()
+        if (enumTarget != null && originalEnumRevision != null) {
+            requireTemplateFileMetadata(enumTarget, originalEnumRevision) { TemplateEnumRevisionChangedException(enumTarget) }
         }
         try {
             for (move in moves) {
-                move.destination.parent?.let { Files.createDirectories(it) }
+                if (move.protectedFile != null) {
+                    commitTemplateFile(move.protectedFile, enumWorkspace!!)
+                    continue
+                }
+                val movingEnumDirectory = enumInImages && move.destination == targetImagesDir
+                if (movingEnumDirectory) requireTemplateFileMetadata(enumTarget!!, originalEnumRevision!!) { TemplateEnumRevisionChangedException(enumTarget) }
                 if (Files.exists(move.destination)) {
-                    Files.createDirectories(move.backup.parent)
                     Files.move(move.destination, move.backup)
                     move.hadOriginal = true
+                    if (movingEnumDirectory) requireTemplateFileRevision(move.backup.resolve(enumRelativeInImages!!), originalEnumRevision!!,
+                        { TemplateEnumRevisionChangedException(enumTarget!!) })
                 }
                 Files.move(move.staged, move.destination)
                 move.installed = true
             }
         } catch (error: Throwable) {
             val rollbackErrors = mutableListOf<String>()
+            val retained = mutableListOf<TemplateRollbackCapture>()
             for (move in moves.asReversed()) {
                 try {
-                    if (move.installed) Files.move(move.destination, move.staged)
+                    if (move.protectedFile != null) {
+                        rollbackTemplateFile(move.protectedFile, enumWorkspace!!)?.let(retained::add)
+                        continue
+                    }
+                    if (move.installed) {
+                        Files.move(move.destination, move.staged)
+                    }
                     if (move.hadOriginal) Files.move(move.backup, move.destination)
+                    if (move.installed && enumInImages && move.destination == targetImagesDir) {
+                        retained += TemplateRollbackCapture(enumTarget!!, stagedEnum!!)
+                    }
                 } catch (rollbackError: Throwable) {
                     rollbackErrors.add(rollbackError.toString())
                 }
             }
             if (rollbackErrors.isNotEmpty()) {
                 preserveStaging = true
-                val backupLocations = listOfNotNull(stagingRoot, enumStagingRoot).joinToString(", ")
+                val backupLocations = listOfNotNull(stagingRoot, enumStagingRoot, enumWorkspace).joinToString(", ")
                 throw IllegalStateException(
-                    "Export failed and rollback was incomplete; backups remain at $backupLocations: ${rollbackErrors.joinToString("; ")}",
+                    "Export failed and rollback was incomplete; backups remain at $backupLocations: ${(rollbackErrors + retained.map { "${it.file} → ${it.captured}" }).joinToString("; ")}",
                     error,
                 )
             }
+            if (retained.isNotEmpty()) {
+                preserveStaging = true
+                throw TemplateExportRolledBackException(retained, error)
+            }
             throw error
         }
+        val enumBackups = mutableListOf<Pair<Path, TemplateFileRevision>>()
+        for (move in moves) {
+            if (move.protectedFile?.hadOriginal == true) enumBackups += move.backup to move.protectedFile.expected
+            if (enumInImages && move.destination == targetImagesDir && move.hadOriginal) {
+                enumBackups += move.backup.resolve(enumRelativeInImages!!) to originalEnumRevision!!
+            }
+        }
+        try { verifyTemplateBackups(enumBackups, listOfNotNull(stagingRoot, enumStagingRoot, enumWorkspace)) }
+        catch (error: Exception) { preserveStaging = true; throw error }
         } finally {
+            protectedEnum?.let(::discardPreparedTemplateFile)
             // 回滚不完整时保留备份以便人工恢复；清理失败不改变已完成的提交结果。
             if (!preserveStaging) {
                 stagingRoot.toFile().deleteRecursively()
                 enumStagingRoot?.toFile()?.deleteRecursively()
+                enumWorkspace?.toFile()?.deleteRecursively()
             }
         }
     }
@@ -316,7 +429,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
      * 2. **成员名**走 [memberNameFor] 规范化成合法标识符。分类名带空格 / 连字符 / 中文时，
      *    `    洗手 台 = '...'` 这种行会让整个文件 `SyntaxError`，用户拿到的枚举文件直接不能用。
      */
-    fun generateLabelEnum(filePath: String, labels: List<String>, originalFilePath: String = filePath) {
+    fun generateLabelEnum(filePath: String, labels: List<String>, originalFilePath: String = filePath, enumClassName: String? = null) {
         val file = File(filePath)
         file.parentFile?.mkdirs()
         // 类名走取值链：**个人偏好（IDE 设置）> 项目约定 `labelEnum.name` > 文件名推导**。
@@ -325,7 +438,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         //
         // ⚠️ 个人覆盖会改掉写进源码的类名，而项目的代码按名字 import。那道闸不在这一层：
         // 覆盖前的确认在 `ui/TemplatePublishFlow`（UI 层）做，见 [LabelEnumGuard]。
-        val rawClassName = OkScriptToolkitSettings.getInstance(project).labelEnumName(originalFilePath).value
+        val rawClassName = enumClassName ?: OkScriptToolkitSettings.getInstance(project).labelEnumName(originalFilePath).value
         // 类名同样进源码：非法标识符直接退回一个安全的默认名，而不是生成坏文件。
         // 走 `writableClassName` 而**不是**内联一个正则 —— 面板的写入前校验要用**同一个**函数
         // 算"将要写入的类名"，两处各写一遍会让警告内容与实际写进去的东西不符。

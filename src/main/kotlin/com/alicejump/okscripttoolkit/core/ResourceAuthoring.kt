@@ -8,7 +8,14 @@ import java.nio.file.Path
 enum class ResourceKind { TEMPLATE, RECT, POINT }
 
 /** Read-only projection, derived afresh from the current authoring data. */
-internal data class AuthoringResource(val name: String, val kind: ResourceKind, val imagePath: Path, val bbox: IntArray) {
+internal data class AuthoringResource(
+    val name: String,
+    val kind: ResourceKind,
+    val imagePath: Path,
+    val bbox: IntArray,
+    val annotationId: Int? = null,
+    val sourceAnnotationFile: Path? = null,
+) {
     val expression: String get() = "self.pos.$name" + if (kind == ResourceKind.RECT) ".to_box()" else ""
     val summary: String get() = if (kind == ResourceKind.POINT) "Point · (${bbox[0]}, ${bbox[1]})" else "Box · ${bbox[2]}×${bbox[3]}"
 }
@@ -43,6 +50,12 @@ internal object ResourceAuthoring {
 
     fun find(project: Project, kind: ResourceKind, name: String): AuthoringResource? {
         if (kind != ResourceKind.TEMPLATE) return positions(project).singleOrNull { it.kind == kind && it.name == name }
+        val runtime = project.service<OkProjectDataService>()
+        if (runtime.feature(name)?.referenceGeometry != null) {
+            val original = runtime.findOkTemplateCocoEntry(name) ?: return null
+            return AuthoringResource(name, kind, original.imagePath, original.bbox, original.annotationId,
+                original.sourceAnnotationFile)
+        }
         val data = templates(project) ?: return null
         val names = data.data.categories.associate { it.id to it.name }
         val annotation = data.data.annotations.singleOrNull { names[it.categoryId] == name } ?: return null

@@ -103,6 +103,29 @@ class PositionPublishTargetsTest {
     }
 
     @Test
+    fun `final overwrite rechecks retain default JSON and generated Python behavior`(@TempDir root: Path) {
+        val positions = PositionResource.PublishResult(
+            listOf(PositionResource.RuntimePosition("button", listOf(0.1, 0.2))), emptyList())
+        val jsonResult = ConfigurablePositionPublisher.publish(PositionPublisherService.Format.JSON,
+            PositionPublishDefaults.JSON_PATH, false, { positions }, { root }) { files ->
+            Files.createDirectories(files.single().parent)
+            Files.writeString(files.single(), "external default JSON content")
+        }
+        assertTrue(jsonResult.conflicts.isEmpty())
+        assertEquals(listOf(root.resolve(PositionPublishDefaults.JSON_PATH)), jsonResult.written)
+        assertFalse(Files.readString(jsonResult.written.single()).contains("external default"))
+
+        val pythonResult = ConfigurablePositionPublisher.publish(PositionPublisherService.Format.PYTHON,
+            "generated", false, { positions }, { root }) { files ->
+            Files.createDirectories(files.first().parent)
+            files.forEach { Files.writeString(it, PositionResource.GENERATED_MARKER + "\n# old generated content\n") }
+        }
+        assertTrue(pythonResult.conflicts.isEmpty())
+        assertEquals(listOf(root.resolve("generated/ScreenRatio.py"), root.resolve("generated/PositionMap.py")), pythonResult.written)
+        pythonResult.written.forEach { assertFalse(Files.readString(it).contains("old generated")) }
+    }
+
+    @Test
     fun `path containment rejects output leaf symlink escaping project`(@TempDir root: Path) {
         val scene = Files.createDirectories(root.resolve("src/scene"))
         val outside = Files.createTempDirectory("position-publish-outside")

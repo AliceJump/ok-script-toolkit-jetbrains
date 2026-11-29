@@ -9,6 +9,7 @@ import com.alicejump.okscripttoolkit.core.AnnotationMergeMode
 import com.alicejump.okscripttoolkit.core.AnnotationSessionSyncState
 import com.alicejump.okscripttoolkit.core.BoxCatalogService
 import com.alicejump.okscripttoolkit.core.CocoAnnotationEdit
+import com.alicejump.okscripttoolkit.core.CocoData
 import com.alicejump.okscripttoolkit.core.CoordinateTuple
 import com.alicejump.okscripttoolkit.core.CoordinateTupleFormat
 import com.alicejump.okscripttoolkit.core.MergeShape
@@ -100,7 +101,7 @@ internal fun annotationCanvasFit(sourceWidth: Int, sourceHeight: Int, availableW
     )
 }
 
-private data class UnifiedShape(
+internal data class UnifiedShape(
     val id: Int,
     val name: String,
     val x: Int,
@@ -108,6 +109,74 @@ private data class UnifiedShape(
     val w: Int,
     val h: Int,
 )
+
+internal fun annotationFocusShape(shapes: List<UnifiedShape>, name: String, annotationId: Int? = null): UnifiedShape? =
+    if (annotationId == null) shapes.firstOrNull { it.name == name }
+    else shapes.singleOrNull { it.id == annotationId && it.name == name }
+
+internal data class AnnotationSaveIdRemap(val ids: Map<Int, Int>, val nextId: Int) {
+    fun id(value: Int): Int = ids[value] ?: value
+    fun shape(value: UnifiedShape): UnifiedShape = value.copy(id = id(value.id))
+    fun shapes(values: List<UnifiedShape>): List<UnifiedShape> = values.map(::shape)
+}
+
+/** The COCO writer retains shape order/content but allocates new ids on each save. */
+internal fun annotationSaveIdRemap(
+    local: List<UnifiedShape>,
+    saved: List<UnifiedShape>,
+    history: List<UnifiedShape>,
+    previousNextId: Int,
+): AnnotationSaveIdRemap {
+    require(local.size == saved.size && local.zip(saved).all { (before, after) -> before.copy(id = after.id) == after })
+    val ids = local.zip(saved).associateTo(mutableMapOf()) { (before, after) -> before.id to after.id }
+    val savedIds = saved.mapTo(mutableSetOf()) { it.id }
+    val historyIds = history.mapTo(mutableSetOf()) { it.id }
+    val retainedIds = (history + local + saved).mapTo(mutableSetOf()) { it.id }
+    var nextId = maxOf(previousNextId, (retainedIds.maxOrNull() ?: 0) + 1)
+    // A disk id may reuse an id belonging to a deleted shape still held by undo/redo.
+    // Move that history-only identity as well, so restoring it cannot alias a live shape.
+    for (id in historyIds) {
+        if (id !in ids && id in savedIds) ids[id] = nextId++
+    }
+    return AnnotationSaveIdRemap(ids, nextId)
+}
+
+internal fun templateAnnotationShapes(data: CocoData, fileName: String): List<UnifiedShape> {
+    val image = data.findImageByFileName(fileName) ?: return emptyList()
+    val names = data.categories.associate { it.id to it.name }
+    return data.annotationsForImage(image.id).mapNotNull { ann ->
+        val name = names[ann.categoryId] ?: return@mapNotNull null
+        UnifiedShape(ann.id, name, ann.bbox[0], ann.bbox[1], ann.bbox[2], ann.bbox[3])
+    }
+}
+
+internal data class TemplateAnnotationSaveState(
+    val sync: AnnotationSessionSyncState,
+    val idRemap: AnnotationSaveIdRemap?,
+    val shapes: List<UnifiedShape>,
+)
+
+internal fun acceptTemplateAnnotationSave(
+    state: AnnotationSessionSyncState,
+    saved: List<UnifiedShape>,
+    revision: String?,
+    history: List<UnifiedShape>,
+    nextId: Int,
+    preview: List<UnifiedShape> = state.local.toUnifiedShapes(),
+): TemplateAnnotationSaveState {
+    val local = state.local.toUnifiedShapes()
+    val onlyIdsChanged = local.size == saved.size && local.zip(saved).all { (before, after) -> before.copy(id = after.id) == after }
+    if (!onlyIdsChanged) {
+        // The writer preserves external edits to other images. A clean open session
+        // for one of those images must follow that content, not accept its stale shapes.
+        val reconciled = reconcileAnnotationSession(AnnotationMergeMode.TEMPLATE, state, saved.toMergeShapes(), revision)
+        return TemplateAnnotationSaveState(reconciled, null, reconciled.displayShapes.toUnifiedShapes())
+    }
+    val remap = annotationSaveIdRemap(local, saved, history, nextId)
+    // A clean session may still display an unfinished drag/resize. Accept the
+    // committed disk content as its base while preserving that preview and gesture.
+    return TemplateAnnotationSaveState(acceptAnnotationSave(saved.toMergeShapes(), revision), remap, remap.shapes(preview))
+}
 
 private fun UnifiedShape.toMergeShape() = MergeShape(id, name, x, y, w, h)
 private fun MergeShape.toUnifiedShape() = UnifiedShape(id, name, x, y, w, h)
@@ -130,8 +199,8 @@ private data class ShapeSession(
 private data class EditTransaction(
     val id: Long,
     val key: SessionKey,
-    val before: List<UnifiedShape>,
-    val after: List<UnifiedShape>,
+    var before: List<UnifiedShape>,
+    var after: List<UnifiedShape>,
     var applied: Boolean = true,
 )
 
@@ -355,14 +424,7 @@ class UnifiedAnnotationPanel(
     }
 
     private fun readSessionShapes(key: SessionKey): List<UnifiedShape> = when (key.kind) {
-        AnnotationKind.TEMPLATE -> {
-            val image = templateData.getImageEntryForFile(key.file)
-            val names = templateData.categories().associate { it.id to it.name }
-            image?.let { templateData.getAnnotationsForImage(it.id) }.orEmpty().mapNotNull { ann ->
-                val name = names[ann.categoryId] ?: return@mapNotNull null
-                UnifiedShape(ann.id, name, ann.bbox[0], ann.bbox[1], ann.bbox[2], ann.bbox[3])
-            }
-        }
+        AnnotationKind.TEMPLATE -> templateAnnotationShapes(templateData.data, key.file)
         AnnotationKind.RECT -> boxCatalog.boxesForImage(key.file).mapIndexed { index, box ->
             UnifiedShape(index + 1, box.path, box.bbox[0], box.bbox[1], box.bbox[2], box.bbox[3])
         }
@@ -517,7 +579,7 @@ class UnifiedAnnotationPanel(
         val templateEdits = dirty.filter { it.key.kind == AnnotationKind.TEMPLATE }.map { session ->
             val file = fileFor(session) ?: return "template:image"
             val size = templateData.readImageHeaderSize(file) ?: return "template:image"
-            CocoAnnotationEdit(file.name, size, session.shapes.map { it.name to intArrayOf(it.x, it.y, it.w, it.h) })
+            CocoAnnotationEdit(file.name, size, session.sync.local.map { it.name to intArrayOf(it.x, it.y, it.w, it.h) })
         }
         val rectEdits = dirty.filter { it.key.kind == AnnotationKind.RECT }.map { session ->
             val file = fileFor(session) ?: return "rect:image"
@@ -544,20 +606,53 @@ class UnifiedAnnotationPanel(
         }
 
         pointCatalog.savePoints(pointEdits)?.let { return rollback("point:$it") }
-        if (templateEdits.isNotEmpty() && !templateData.saveAnnotationEdits(templateEdits)) {
-            return rollback("template:${templateData.lastError ?: "write"}")
-        }
+        val templateSnapshot = if (templateEdits.isNotEmpty()) synchronized(templateData) {
+            if (!templateData.saveAnnotationEdits(templateEdits)) {
+                return rollback("template:${templateData.lastError ?: "write"}")
+            }
+            templateData.annotationSnapshot()
+        } else null
         if (rectEdits.isNotEmpty() && !boxCatalog.annotations.saveAnnotationEdits(rectEdits)) {
             return rollback("rect:${boxCatalog.annotations.lastError ?: "write"}")
         }
         val savedKinds = dirty.mapTo(mutableSetOf()) { it.key.kind }
         for (open in sessions.values.filter { it.key.kind in savedKinds }) {
-            val local = open.shapes.toMergeShapes()
-            open.sync = acceptAnnotationSave(local, sourceRevision(open.key.kind))
-            open.dirty = false
-            drafts.unsetValue(draftKey(open.key))
+            if (open.key.kind == AnnotationKind.TEMPLATE) {
+                val transactions = (globalUndo + globalRedo + kindUndo.getValue(open.key.kind) + kindRedo.getValue(open.key.kind))
+                    .filter { it.key == open.key }.distinctBy { it.id }
+                val snapshot = checkNotNull(templateSnapshot)
+                val canonical = templateAnnotationShapes(snapshot.data, open.key.file)
+                val accepted = acceptTemplateAnnotationSave(
+                    open.sync.copy(dirty = open.dirty), canonical, snapshot.revision,
+                    transactions.flatMap { it.before + it.after }, open.nextId, preview = open.shapes)
+                open.sync = accepted.sync
+                open.shapes = accepted.shapes.toMutableList()
+                open.dirty = accepted.sync.dirty
+                val remap = accepted.idRemap
+                if (remap != null) {
+                    transactions.forEach { tx ->
+                        tx.before = remap.shapes(tx.before)
+                        tx.after = remap.shapes(tx.after)
+                    }
+                    open.nextId = remap.nextId
+                    if (open.key == currentKey) canvas.remapAnnotationIds(remap)
+                } else {
+                    open.nextId = nextAnnotationId(open.nextId, open.shapes.toMergeShapes(), open.sync.base)
+                    clearHistoryFor(open.key)
+                    if (open.key == currentKey) canvas.applySession(open, keepViewport = true)
+                }
+            } else {
+                open.sync = acceptAnnotationSave(open.shapes.toMergeShapes(), sourceRevision(open.key.kind))
+                open.dirty = false
+            }
+            if (open.dirty) preserveDraft(open) else drafts.unsetValue(draftKey(open.key))
         }
-        return null
+        if (kind == AnnotationKind.TEMPLATE && kind in savedKinds) {
+            syncRows()
+            canvas.repaint()
+        }
+        if (AnnotationKind.TEMPLATE in savedKinds) refreshHistoryButtons()
+        return if (sessions.values.any { it.sync.hasConflicts }) "conflict" else null
     }
 
     private fun autoSave() {
@@ -576,14 +671,14 @@ class UnifiedAnnotationPanel(
     val hasUnsavedChanges: Boolean get() = sessions.values.any { it.dirty }
     val focusedComponent: JComponent get() = canvas
 
-    internal fun focusResource(target: AnnotationKind, name: String) {
+    internal fun focusResource(target: AnnotationKind, name: String, annotationId: Int? = null) {
         switchKind(target)
         templateMode.isSelected = target == AnnotationKind.TEMPLATE
         rectMode.isSelected = target == AnnotationKind.RECT
         pointMode.isSelected = target == AnnotationKind.POINT
-        canvas.focusResource(name)
+        canvas.focusResource(name, annotationId)
         syncRows()
-        SwingUtilities.invokeLater { if (!disposed) canvas.focusResource(name) }
+        SwingUtilities.invokeLater { if (!disposed) canvas.focusResource(name, annotationId) }
     }
 
     fun showImage(nextImages: List<TemplateImage>, index: Int) {
@@ -856,8 +951,21 @@ class UnifiedAnnotationPanel(
         }
 
         fun selectedIds(): Set<Int> = selected.toSet()
-        fun focusResource(name: String) {
-            val shape = shapes().firstOrNull { it.name == name } ?: return
+        fun remapAnnotationIds(remap: AnnotationSaveIdRemap) {
+            val selection = selected.map(remap::id)
+            selected.clear(); selected.addAll(selection)
+            hovered = remap.id(hovered)
+            dragId = dragId?.let(remap::id)
+            resizeId = resizeId?.let(remap::id)
+            dragOriginal = dragOriginal?.let(remap::shape)
+            resizeOriginal = resizeOriginal?.let(remap::shape)
+        }
+        fun focusResource(name: String, annotationId: Int? = null) {
+            val shape = annotationFocusShape(shapes(), name, annotationId)
+            if (shape == null) {
+                if (annotationId != null) { selected.clear(); repaint() }
+                return
+            }
             hidden.getValue(kind).remove(name)
             selected.clear(); selected += shape.id
             if (kind != AnnotationKind.POINT) scale = max(fitScale, minOf(scale,

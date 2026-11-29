@@ -13,12 +13,38 @@ import com.alicejump.okscripttoolkit.core.positionPublishTargetInputError
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
+import java.nio.file.Path
 
-data class PositionPublishPlan(val format: PositionPublisherService.Format, val target: String)
+data class PositionPublishPlan(val format: PositionPublisherService.Format, val target: String, val root: Path) {
+    /** Match ConfigurablePositionPublisher's actual files, not the whole Python output directory. */
+    internal fun outputFiles(): List<Path> = when (format) {
+        PositionPublisherService.Format.JSON -> listOf(root.resolve(target).normalize())
+        PositionPublisherService.Format.PYTHON -> listOf("ScreenRatio.py", "PositionMap.py").map { root.resolve(target).resolve(it).normalize() }
+    }
+}
+
+/** Every attempt rechecks the group and authorizes only files shown in previous dialogs. */
+internal fun <T : Any> publishPositionsWithConfirmation(beforeWrite: () -> Boolean, publish: (Set<Path>) -> T,
+                                                 conflicts: (T) -> List<Path>, confirm: (T) -> Boolean): T? {
+    val approved = linkedSetOf<Path>()
+    while (beforeWrite()) {
+        val result = publish(approved.toSet())
+        val pending = conflicts(result)
+        if (pending.isEmpty()) return result
+        val newFiles = pending.map { it.toAbsolutePath().normalize() }.filterNot { it in approved }
+        // The target has one JSON file or two Python files. Each retry must add an approval.
+        if (newFiles.isEmpty() || !confirm(result)) return null
+        approved.addAll(newFiles)
+    }
+    return null
+}
+
+private class PositionPublishCancelled : RuntimeException()
 
 /** 配置与取消决定先完成，实际发布返回结果供统一发布链决定是否继续。 */
 object PositionPublishFlow {
     fun configure(project: Project, rect: Boolean = true, point: Boolean = true): PositionPublishPlan? {
+        val root = project.service<OkProjectDataService>().rootPath() ?: return null
         while (true) {
             val json = PositionPublishTargets.resolve(project, PositionPublishTargets.Kind.JSON)
             val python = PositionPublishTargets.resolve(project, PositionPublishTargets.Kind.PYTHON)
@@ -32,8 +58,9 @@ object PositionPublishFlow {
                 0, 1 -> {
                     if (rect != point && Messages.showYesNoDialog(project, message("position.selectionWarning"),
                             message("publish.title"), Messages.getWarningIcon()) != Messages.YES) return null
-                    return if (choice == 0) PositionPublishPlan(PositionPublisherService.Format.JSON, json.value)
-                        else PositionPublishPlan(PositionPublisherService.Format.PYTHON, python.value)
+                    if (!sameRoot(project, root)) return null
+                    return if (choice == 0) PositionPublishPlan(PositionPublisherService.Format.JSON, json.value, root)
+                        else PositionPublishPlan(PositionPublisherService.Format.PYTHON, python.value, root)
                 }
                 2 -> editTarget(project, PositionPublishTargets.Kind.JSON, json)
                 3 -> editTarget(project, PositionPublishTargets.Kind.PYTHON, python)
@@ -68,21 +95,31 @@ object PositionPublishFlow {
         PositionPublishTargets.setPersonal(project, kind, input)
     }
 
-    fun publish(project: Project, rect: Boolean, point: Boolean, plan: PositionPublishPlan): Boolean {
+    fun publish(project: Project, rect: Boolean, point: Boolean, plan: PositionPublishPlan,
+                beforeWrite: () -> Boolean = { true }, beforeOutputWrite: (List<Path>) -> Boolean = { true }): Boolean {
+        fun ready() = sameRoot(project, plan.root) && beforeWrite() && sameRoot(project, plan.root)
         val selection = PositionPublisherService.Selection(rect, point)
-        var result = ConfigurablePositionPublisher.publish(project, plan.format, selection, plan.target, false)
-        if (result.conflicts.isNotEmpty()) {
-            val files = result.conflicts.joinToString("\n")
-            if (Messages.showYesNoDialog(project, message("position.overwrite", files), message("publish.title"),
-                    Messages.getWarningIcon()) != Messages.YES) return false
-            result = ConfigurablePositionPublisher.publish(project, plan.format, selection, plan.target, true)
-        }
+        val result = try { publishPositionsWithConfirmation(::ready,
+            { approved -> ConfigurablePositionPublisher.publish(project, plan.format, selection, plan.target, approved) { files ->
+                if (!sameRoot(project, plan.root) || !beforeOutputWrite(files) || !sameRoot(project, plan.root))
+                    throw PositionPublishCancelled()
+            } },
+            { it.conflicts },
+            { conflict -> Messages.showYesNoDialog(project, message("position.overwrite", conflict.conflicts.joinToString("\n")),
+                message("publish.title"), Messages.getWarningIcon()) == Messages.YES })
+        } catch (_: PositionPublishCancelled) { return false } ?: return false
         if (result.errors.isNotEmpty()) {
             Messages.showErrorDialog(project, message("position.failed", result.errors.joinToString(", ")), message("publish.title"))
             return false
         }
         Messages.showInfoMessage(project, message("position.done", result.written.joinToString("\n")), message("publish.title"))
         return true
+    }
+
+    private fun sameRoot(project: Project, root: Path): Boolean {
+        if (publishRootsMatch(root, project.service<OkProjectDataService>().rootPath(), null, root)) return true
+        TemplatePublishFlow.showProjectChanged(project)
+        return false
     }
 
     private fun sourceLabel(layer: ConventionLayer) = message(when (layer) {

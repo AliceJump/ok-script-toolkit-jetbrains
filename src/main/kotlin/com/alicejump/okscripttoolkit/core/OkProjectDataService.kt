@@ -1,20 +1,26 @@
 package com.alicejump.okscripttoolkit.core
 
+import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import com.alicejump.okscripttoolkit.settings.OkScriptToolkitSettings
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.intellij.DynamicBundle
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.components.Service
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.util.ui.UIUtil
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
@@ -25,6 +31,58 @@ private val JSON = ObjectMapper()
 private val LOCALE_ORDER = listOf("zh_CN", "zh_TW", "en_US", "ja_JP", "ko_KR", "es_ES")
 private const val SCAN_THROTTLE_MS = 300L
 
+/** Reserve the next probe before releasing the current one, so forced refreshes cannot be lost. */
+internal class ConfigProbeQueue {
+    private var runningRoot: String? = null
+    private var latestRoot: String? = null
+    private val forcedRoots = mutableSetOf<String>()
+
+    @Synchronized
+    fun request(root: String, force: Boolean, resolvedRoot: String?): Boolean {
+        latestRoot = root
+        if (force) forcedRoots.add(root)
+        if (runningRoot != null) return false
+        if (root !in forcedRoots && resolvedRoot == root) return false
+        forcedRoots.remove(root)
+        runningRoot = root
+        return true
+    }
+
+    @Synchronized
+    fun finish(root: String): String? {
+        check(runningRoot == root)
+        val next = latestRoot?.takeIf { it != root || it in forcedRoots }
+        // A different latest root must not consume a pending invalidation for this one.
+        // Its next request must bypass the cached result even after this queue becomes idle.
+        if (next != null) forcedRoots.remove(next)
+        runningRoot = next
+        return next
+    }
+}
+
+internal fun splitWatchedFiles(folder: Path, enumerate: (Path) -> List<Path> = { directory ->
+    Files.list(directory).use { files -> files.filter { Files.isRegularFile(it) }.toList() }
+}): List<Path> {
+    if (!Files.isDirectory(folder)) return emptyList()
+    return try {
+        listOf(folder) + enumerate(folder)
+    } catch (error: NoSuchFileException) {
+        if (Files.notExists(folder)) emptyList() else throw error
+    }
+}
+
+internal data class RuntimeFileStamp(val modified: FileTime, val size: Long, val identity: String?)
+
+/** Compare every watched path, including additions/removals and replacement file identities. */
+internal fun runtimeFileStamps(files: Collection<Path>): Map<Path, RuntimeFileStamp?> = files.associate { file ->
+    file.toAbsolutePath().normalize() to try {
+        val attributes = Files.readAttributes(file, BasicFileAttributes::class.java)
+        RuntimeFileStamp(attributes.lastModifiedTime(), attributes.size(), attributes.fileKey()?.toString())
+    } catch (_: NoSuchFileException) {
+        null // A file removed after enumeration must differ from its last successful snapshot.
+    }
+}
+
 data class LangNode(val value: String, val type: String)
 data class LangEntry(val module: String, val key: String, val locales: Map<String, LangNode>)
 data class FeatureTemplate(
@@ -33,6 +91,11 @@ data class FeatureTemplate(
     val bbox: IntArray,
     val width: Int,
     val height: Int,
+    val sourceRoot: Path? = null,
+    val referenceGeometry: SplitTemplateFormat.Geometry? = null,
+    val sourceAnnotationId: Int? = null,
+    val sourceAnnotationFile: Path? = null,
+    val sourceAnnotationIndex: Int? = null,
 )
 data class EffectEntry(val id: String, val description: String, val category: String)
 
@@ -43,14 +106,14 @@ class OkProjectDataService(private val project: Project) {
         val poDomains: Map<String, Map<String, Map<String, LangNode>>>,
         val features: Map<String, FeatureTemplate>,
         val effects: Map<String, EffectEntry>,
-        val stamp: Long,
+        val fileStamps: Map<Path, RuntimeFileStamp?>?,
         val settingsStamp: Long,
     )
 
     @Volatile
-    private var snapshot = Snapshot(emptyMap(), emptyMap(), emptyMap(), emptyMap(), -1L, -1L)
-    private val fileStamps = ConcurrentHashMap<Path, Long>()
+    private var snapshot = Snapshot(emptyMap(), emptyMap(), emptyMap(), emptyMap(), null, -1L)
     private val lastRefreshAttempt = AtomicLong(0L)
+    private val splitLoadDiagnostics = ConcurrentHashMap<Path, String>()
 
     fun modules(): List<String> = current().modules.keys.sorted()
 
@@ -88,50 +151,36 @@ class OkProjectDataService(private val project: Project) {
     private val okTemplateCocoCache = ConcurrentHashMap<OkTemplateCocoKey, OkTemplateCocoResult>()
     private val okTemplateCocoMissCache = ConcurrentHashMap<OkTemplateCocoKey, Long>()
 
-    fun findOkTemplateCocoEntry(name: String): Pair<Path, IntArray>? {
+    fun findOkTemplateCocoEntry(name: String): RuntimeTemplateSources.OriginalTemplate? {
         val root = rootPath()?.toAbsolutePath()?.normalize() ?: return null
-        val templatesDir = settings().okTemplatesDirectory()
-        val key = OkTemplateCocoKey(root, templatesDir, name)
-        okTemplateCocoCache[key]?.let { cached ->
-            if (System.currentTimeMillis() - cached.resolvedAt < 30_000L) {
-                return cached.imagePath to cached.bbox
-            }
+        val directory = settings().okTemplatesDirectory()
+        val runtime = feature(name)
+        val sources = listOf(root, root.resolve("ok_tasks"))
+        if (runtime?.referenceGeometry != null) {
+            // Publishing main authoring data to ok_tasks/assets does not move the original.
+            return RuntimeTemplateSources.originalForSplit(runtime, listOf(
+                root.resolve(directory).resolve("coco_annotations.json"),
+                root.resolve("ok_tasks").resolve(Paths.get(directory).fileName).resolve("coco_annotations.json"),
+            ))
         }
-        okTemplateCocoMissCache[key]?.let { missAt ->
-            if (System.currentTimeMillis() - missAt < 30_000L) return null
-        }
-
-        val cocoFiles = listOf(
-            resolve(root, templatesDir).resolve("coco_annotations.json"),
-            root.resolve("ok_tasks").resolve(resolve(root, templatesDir).fileName.toString())
-                .resolve("coco_annotations.json"),
-        )
-        for (coco in cocoFiles) {
-            if (!coco.isRegularFile()) continue
-            val entry = runCatching {
-                val data = JSON.readTree(coco.toFile())
-                val categories = data.path("categories").associate { it.path("id").asInt() to it.path("name").asText() }
-                val images = data.path("images").associate { it.path("id").asInt() to it.path("file_name").asText() }
-                var found: Pair<Path, IntArray>? = null
-                for (ann in data.path("annotations")) {
-                    if (categories[ann.path("category_id").asInt()] != name) continue
-                    val imageFile = images[ann.path("image_id").asInt()] ?: continue
-                    val bboxNode = ann.path("bbox")
-                    if (!bboxNode.isArray || bboxNode.size() < 4) continue
-                    val bbox = IntArray(4) { bboxNode[it].asDouble().toInt() }
-                    if (bbox[2] <= 0 || bbox[3] <= 0) continue
-                    found = coco.parent.resolve(imageFile).normalize() to bbox
-                    break
+        for (sourceRoot in sources) {
+            val templatesDir = if (sourceRoot == root) directory else Paths.get(directory).fileName.toString()
+            val key = OkTemplateCocoKey(sourceRoot, templatesDir, name)
+            okTemplateCocoCache[key]?.let { cached ->
+                if (System.currentTimeMillis() - cached.resolvedAt < 30_000L && Files.isRegularFile(cached.imagePath)) {
+                    return RuntimeTemplateSources.OriginalTemplate(cached.imagePath, cached.bbox)
                 }
-                found
-            }.getOrNull()
+            }
+            val miss = okTemplateCocoMissCache[key]
+            if (miss != null && System.currentTimeMillis() - miss < 30_000L) continue
+            val entry = RuntimeTemplateSources.original(name, sourceRoot, templatesDir)
             if (entry != null) {
                 okTemplateCocoCache[key] = OkTemplateCocoResult(entry.first, entry.second, System.currentTimeMillis())
                 okTemplateCocoMissCache.remove(key)
-                return entry
+                return RuntimeTemplateSources.OriginalTemplate(entry.first, entry.second)
             }
+            okTemplateCocoMissCache[key] = System.currentTimeMillis()
         }
-        okTemplateCocoMissCache[key] = System.currentTimeMillis()
         return null
     }
     fun effectIds(): List<String> = current().effects.keys.sorted()
@@ -169,8 +218,8 @@ class OkProjectDataService(private val project: Project) {
     @Volatile
     private var probedWindow: Pair<String, WindowConfig?>? = null
 
-    /** 后台探测是否在跑 —— 避免每次访问都拉起一个 Python 进程。 */
-    private val cocoProbeRunning = AtomicBoolean(false)
+    /** 合并并发探测；配置变更发生于探测期间时，完成后仍会重探一次。 */
+    private val cocoProbes = ConfigProbeQueue()
 
     /**
      * 运行时模板库的候选计划（同步）。
@@ -200,6 +249,20 @@ class OkProjectDataService(private val project: Project) {
     fun cocoFeatureRelPaths(): List<String> =
         CocoFeaturePath.relPaths(cocoFeaturePlan(), rootPath()?.toString().orEmpty())
 
+    private fun runtimeTemplateSources(root: Path): List<RuntimeTemplateSources.Source> {
+        val files = cocoFeatureFiles()
+        val probe = probedWindow?.takeIf { it.first == root.toString() }
+        val config = probe?.second
+        return RuntimeTemplateSources.resolve(root, files, config?.templateFolder, config?.templateFolderDeclared == true,
+            // A completed null result is unknown; only the initial pending probe may use the default.
+            cocoFeaturePlan().preferred, folderResolved = probe == null || config?.templateFolderResolved == true)
+    }
+
+    fun splitTemplateFolders(): List<Path> {
+        val root = rootPath() ?: return emptyList()
+        return runtimeTemplateSources(root).mapNotNull { it.splitFolder }
+    }
+
     /**
      * 按需在后台探测 `config.py` 的 `template_matching.coco_feature_json`。
      *
@@ -214,36 +277,40 @@ class OkProjectDataService(private val project: Project) {
     fun ensureCocoFeatureProbed(force: Boolean = false) {
         val root = rootPath()?.toString().orEmpty()
         if (root.isBlank()) return
-        if (!force && probedWindow?.first == root) return
-        if (!cocoProbeRunning.compareAndSet(false, true)) return
-
-        val pythonPath = ScreenshotCapture.detectPythonPath(root, project)
-        // `probeWindowConfig` 是**实例方法**（`detectPythonPath` / `detectProjectDir` 才是
-        // companion 成员），所以这里要建一个实例 —— 相比它内部拉起的 Python 进程，
-        // 这点开销可以忽略。
-        val capture = ScreenshotCapture(project)
-        CompletableFuture.supplyAsync {
-            runCatching { capture.probeWindowConfig(root, pythonPath) }.getOrNull()
-        }.whenComplete { config, _ ->
-            probedWindow = root to config
-            cocoProbeRunning.set(false)
-            if (project.isDisposed) return@whenComplete
-            // 路径可能变了 → 作废快照并广播，让面板下一次访问拿到新库
-            invalidate()
-            UIUtil.invokeLaterIfNeeded {
-                project.messageBus.syncPublisher(OkDataChangeService.TOPIC).dataChanged()
-            }
-        }
+        if (cocoProbes.request(root, force, probedWindow?.first)) startCocoFeatureProbe(root)
     }
+
+    private fun startCocoFeatureProbe(root: String, probe: (String) -> WindowConfig? = { projectRoot ->
+        val pythonPath = ScreenshotCapture.detectPythonPath(projectRoot, project)
+        ScreenshotCapture(project).probeWindowConfig(projectRoot, pythonPath)
+    }): CompletableFuture<WindowConfig?> =
+        CompletableFuture.supplyAsync {
+            runCatching { probe(root) }.getOrNull()
+        }.whenComplete { config, _ ->
+            val currentRoot = !project.isDisposed && rootPath()?.toString() == root
+            if (currentRoot) probedWindow = root to config
+            val nextRoot = cocoProbes.finish(root)
+            if (project.isDisposed) return@whenComplete
+            if (currentRoot) {
+                // Only a result for the current project root can replace its cache or trigger a refresh.
+                invalidate()
+                UIUtil.invokeLaterIfNeeded {
+                    if (!project.isDisposed && rootPath()?.toString() == root) {
+                        project.messageBus.syncPublisher(OkDataChangeService.TOPIC).dataChanged()
+                    }
+                }
+            }
+            if (nextRoot != null) startCocoFeatureProbe(nextRoot)
+        }
 
     @Synchronized
     fun refresh(force: Boolean = false) {
         val root = rootPath() ?: return
         val settings = settings()
         val allFiles = watchedFiles(root, settings)
-        val stamp = allFiles.maxOfOrNull(::fileStamp) ?: 0L
+        val fileStamps = runtimeFileStamps(allFiles)
         val settingsStamp = settings.stateModificationCount
-        if (!force && stamp == snapshot.stamp && settingsStamp == snapshot.settingsStamp) return
+        if (!force && fileStamps == snapshot.fileStamps && settingsStamp == snapshot.settingsStamp) return
 
         val modules = loadLangModules(root.resolve(settings.langDirectory()))
         val po = if (settings.enablePoData()) {
@@ -253,11 +320,14 @@ class OkProjectDataService(private val project: Project) {
         }
         val features = loadFeatures(root)
         val effects = loadEffects(resolve(root, settings.effectsFile()))
-        snapshot = Snapshot(modules, po, features, effects, stamp, settingsStamp)
+        snapshot = Snapshot(modules, po, features, effects, fileStamps, settingsStamp)
     }
 
+    @Synchronized
     fun invalidate() {
-        snapshot = snapshot.copy(stamp = -1L)
+        okTemplateCocoCache.clear()
+        okTemplateCocoMissCache.clear()
+        snapshot = snapshot.copy(fileStamps = null)
     }
 
     private fun current(): Snapshot {
@@ -265,7 +335,7 @@ class OkProjectDataService(private val project: Project) {
         // 300ms 节流避免每个按键触发一轮全量目录遍历。
         val now = System.currentTimeMillis()
         val last = lastRefreshAttempt.get()
-        if (snapshot.stamp != -1L && now - last < SCAN_THROTTLE_MS) return snapshot
+        if (snapshot.fileStamps != null && now - last < SCAN_THROTTLE_MS) return snapshot
         if (lastRefreshAttempt.compareAndSet(last, now)) refresh()
         return snapshot
     }
@@ -282,8 +352,11 @@ class OkProjectDataService(private val project: Project) {
         collectFiles(root.resolve(settings.langDirectory()), files) { it.toString().endsWith(".json", true) }
         collectFiles(root.resolve(settings.poDirectory()), files) { it.toString().endsWith(".po", true) }
         // 运行时模板库路径可配（项目约定 → config.py → 两个惯例位置），不能写死。
-        for (coco in cocoFeatureFiles() + resolve(root, settings.effectsFile())) {
+        for (coco in runtimeTemplateSources(root).flatMap { it.cocoFiles } + resolve(root, settings.effectsFile())) {
             if (coco.isRegularFile()) files.add(coco)
+        }
+        for (folder in splitTemplateFolders()) {
+            files.addAll(splitWatchedFiles(folder)) // Include the directory stamp for add/remove events.
         }
         return files
     }
@@ -292,14 +365,6 @@ class OkProjectDataService(private val project: Project) {
         if (!dir.isDirectory()) return
         Files.walk(dir).use { stream -> stream.filter { it.isRegularFile() && accept(it) }.forEach(out::add) }
     }
-
-    private fun fileStamp(file: Path): Long = fileStamps.compute(file) { _, old ->
-        try {
-            Files.getLastModifiedTime(file).toMillis() xor Files.size(file)
-        } catch (_: Exception) {
-            old ?: 0L
-        }
-    } ?: 0L
 
     private fun loadLangModules(dir: Path): Map<String, Map<String, Map<String, LangNode>>> {
         if (!dir.isDirectory()) return emptyMap()
@@ -363,32 +428,24 @@ class OkProjectDataService(private val project: Project) {
     }
 
     private fun loadFeatures(root: Path): Map<String, FeatureTemplate> {
-        val result = linkedMapOf<String, FeatureTemplate>()
-        // 运行时模板库路径可配，不能写死（见 [cocoFeaturePlan]）。
-        for (coco in cocoFeatureFiles()) {
-            if (!coco.isRegularFile()) continue
-            runCatching {
-                val data = JSON.readTree(coco.toFile())
-                val images = data.path("images").associate { it.path("id").asInt() to it.path("file_name").asText() }
-                val categories = data.path("categories").associate { it.path("id").asInt() to it.path("name").asText() }
-                data.path("annotations").forEach { ann ->
-                    val name = categories[ann.path("category_id").asInt()] ?: return@forEach
-                    val image = images[ann.path("image_id").asInt()] ?: return@forEach
-                    val bboxNode = ann.path("bbox")
-                    if (!bboxNode.isArray || bboxNode.size() < 4) return@forEach
-                    val bbox = IntArray(4) { bboxNode[it].asDouble().toInt() }
-                    if (bbox[2] <= 0 || bbox[3] <= 0) return@forEach
-                    result[name] = FeatureTemplate(
-                        name,
-                        coco.parent.resolve(image).normalize(),
-                        bbox,
-                        bbox[2],
-                        bbox[3],
-                    )
+        val failures = linkedMapOf<Path, Throwable>()
+        val features = RuntimeTemplateSources.load(runtimeTemplateSources(root)) { folder, error ->
+            failures[folder.toAbsolutePath().normalize()] = error
+        }
+        splitLoadDiagnostics.keys.removeIf { it !in failures }
+        for ((folder, error) in failures) {
+            val reason = error.message ?: error.javaClass.simpleName
+            if (splitLoadDiagnostics.put(folder, reason) == reason) continue
+            LOG.warn("Could not load Split templates from $folder", error)
+            UIUtil.invokeLaterIfNeeded {
+                if (!project.isDisposed && splitLoadDiagnostics[folder] == reason) {
+                    NotificationGroupManager.getInstance().getNotificationGroup("okScriptToolkit")
+                        .createNotification(OkScriptToolkitBundle.message("templateAsset.splitLoadFailed", folder, reason),
+                            NotificationType.WARNING).notify(project)
                 }
             }
         }
-        return result
+        return features
     }
 
     private fun loadEffects(file: Path): Map<String, EffectEntry> {
@@ -397,6 +454,7 @@ class OkProjectDataService(private val project: Project) {
     }
 
     companion object {
+        private val LOG = Logger.getInstance(OkProjectDataService::class.java)
         fun parsePo(text: String): List<Pair<String, String>> {
             val entries = mutableListOf<Pair<String, String>>()
             var msgid: String? = null

@@ -3,6 +3,7 @@ package com.alicejump.okscripttoolkit.ui
 import com.alicejump.okscripttoolkit.AnnotationUiBundle
 import com.alicejump.okscripttoolkit.core.ResourceAuthoring
 import com.alicejump.okscripttoolkit.core.ResourceKind
+import com.alicejump.okscripttoolkit.core.RuntimeTemplateSources
 import com.alicejump.okscripttoolkit.core.TemplateImage
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
@@ -11,11 +12,13 @@ import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileEditorPolicy
 import com.intellij.openapi.fileEditor.FileEditorProvider
 import com.intellij.openapi.fileEditor.FileEditorState
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.fileTypes.FileType
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.testFramework.LightVirtualFile
 import java.beans.PropertyChangeListener
 import java.util.concurrent.CompletableFuture
@@ -58,7 +61,8 @@ class AnnotationEditor(project: Project, private val file: AnnotationEditorFile)
     override fun getFile(): VirtualFile = file
     override fun dispose() = panel.dispose()
     fun showImage(images: List<TemplateImage>, index: Int) = panel.showImage(images, index)
-    internal fun focusResource(kind: AnnotationKind, name: String) = panel.focusResource(kind, name)
+    internal fun focusResource(kind: AnnotationKind, name: String, annotationId: Int? = null) =
+        panel.focusResource(kind, name, annotationId)
 }
 
 internal fun openUnifiedAnnotationEditor(project: Project, images: List<TemplateImage>, index: Int) {
@@ -72,9 +76,15 @@ internal fun openUnifiedAnnotationEditor(project: Project, images: List<Template
 internal fun openResourceAnnotationEditor(project: Project, kind: ResourceKind, name: String) {
     CompletableFuture.supplyAsync {
         val resource = ResourceAuthoring.find(project, kind, name) ?: return@supplyAsync null
-        val images = ResourceAuthoring.templates(project)?.listImages().orEmpty()
-        val index = images.indexOfFirst { it.file.toPath().toAbsolutePath().normalize() == resource.imagePath.toAbsolutePath().normalize() }
-        if (index < 0) null else images to index
+        val annotations = ResourceAuthoring.templates(project)
+        val images = annotations?.listImages().orEmpty()
+        val target = RuntimeTemplateSources.originalNavigation(resource.imagePath, images.map { it.file.toPath() },
+            resource.annotationId, resource.sourceAnnotationFile, annotations?.annotationFile)
+            ?: return@supplyAsync null
+        val original = if (target.annotationIndex == null) {
+            LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target.image) ?: return@supplyAsync null
+        } else null
+        Triple(images, target, original)
     }.whenComplete { result, error -> SwingUtilities.invokeLater {
         if (project.isDisposed) return@invokeLater
         if (error != null || result == null) {
@@ -82,7 +92,14 @@ internal fun openResourceAnnotationEditor(project: Project, kind: ResourceKind, 
                 .createNotification(AnnotationUiBundle.message("preview.resourceMissing", name), NotificationType.WARNING).notify(project)
             return@invokeLater
         }
-        val (images, index) = result
+        val (images, target, original) = result
+        val index = target.annotationIndex
+        if (index == null) {
+            OpenFileDescriptor(project, checkNotNull(original)).navigate(true)
+            NotificationGroupManager.getInstance().getNotificationGroup("okScriptToolkit")
+                .createNotification(AnnotationUiBundle.message("preview.originalViewOnly"), NotificationType.INFORMATION).notify(project)
+            return@invokeLater
+        }
         openUnifiedAnnotationEditor(project, images, index)
         val manager = FileEditorManager.getInstance(project)
         manager.openFiles.filterIsInstance<AnnotationEditorFile>().firstOrNull()?.let { file ->
@@ -91,7 +108,7 @@ internal fun openResourceAnnotationEditor(project: Project, kind: ResourceKind, 
                     ResourceKind.TEMPLATE -> AnnotationKind.TEMPLATE
                     ResourceKind.RECT -> AnnotationKind.RECT
                     ResourceKind.POINT -> AnnotationKind.POINT
-                }, name)
+                }, name, target.focusAnnotationId)
             }
         }
     } }

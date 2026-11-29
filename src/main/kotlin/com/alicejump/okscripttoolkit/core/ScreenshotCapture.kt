@@ -138,7 +138,7 @@ class ScreenshotCapture(private val project: Project) {
         }
     }
 
-    private fun windowConfigFromProbe(node: JsonNode): WindowConfig? {
+    internal fun windowConfigFromProbe(node: JsonNode): WindowConfig? {
         if (!node.path("ok").asBoolean(false)) return null
         return WindowConfig(
             exe = node.path("exe")?.let { n ->
@@ -154,6 +154,10 @@ class ScreenshotCapture(private val project: Project) {
             // 字符串 "null" —— 所以必须用 `isTextual` 判，不能只看非空。
             cocoFeatureJson = node.path("coco_feature_json")
                 ?.takeIf { it.isTextual && it.asText().isNotBlank() }?.asText(),
+            templateFolder = node.path("template_folder")
+                ?.takeIf { it.isTextual }?.asText(),
+            templateFolderDeclared = node.path("template_folder_declared").asBoolean(false),
+            templateFolderResolved = node.path("template_folder_resolved").asBoolean(true),
             labelEnumRelativePath = node.path("label_enum_relative_path")
                 ?.takeIf { it.isTextual && it.asText().isNotBlank() }?.asText(),
         ).also { LOG.info("Detected window config: ${it.describe()}") }
@@ -297,7 +301,11 @@ data class WindowConfig(
      * 见 [CocoFeaturePath]：它和素材面板的 `<模板目录>/coco_annotations.json` 是两个不同的文件。
      */
     val cocoFeatureJson: String? = null,
+    val templateFolder: String? = null,
+    val templateFolderDeclared: Boolean = false,
     val labelEnumRelativePath: String? = null,
+    /** False means the static probe could not determine the main Split source, not that it is disabled. */
+    val templateFolderResolved: Boolean = true,
 ) {
     fun describe(): String = listOfNotNull(
         exe?.takeIf { it.isNotEmpty() }?.let { "exe: ${it.joinToString(", ")}" },
