@@ -1,7 +1,10 @@
 package com.alicejump.okscripttoolkit.core
 
 import com.alicejump.okscripttoolkit.TestTmp
+import com.alicejump.okscripttoolkit.TestFileLinks.createSymbolicLink as symbolicLink
+import com.alicejump.okscripttoolkit.TestJpegImages
 import java.awt.image.BufferedImage
+import java.io.ByteArrayInputStream
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
@@ -11,6 +14,7 @@ import javax.imageio.IIOImage
 import javax.imageio.ImageWriteParam
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertContentEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
@@ -30,6 +34,61 @@ class RuntimeTemplateSourcesTest {
             mutableListOf(CocoAnnotation(1, 1, 1, intArrayOf(x, 3, 4, 2), 8)),
             mutableListOf(CocoCategory(1, name)))
         return Files.writeString(folder.resolve("coco_annotations.json"), CocoAnnotationData.serializeCoco(data).toPrettyString())
+    }
+
+    @Test
+    fun `JPEG pixel and marker corruption cannot shadow Packed or resolve an editable original`() {
+        val root = TestTmp.create("runtime-jpeg-integrity").toPath()
+        val source = Files.createDirectories(root.resolve("ok_templates")).resolve("original.jpg")
+        val authoring = source.resolveSibling("coco_annotations.json")
+        val data = CocoData(mutableListOf(CocoImage(1, "original.jpg", 64, 48)),
+            mutableListOf(CocoAnnotation(1, 1, 1, intArrayOf(0, 0, 64, 48), 64 * 48)), mutableListOf(CocoCategory(1, "button")))
+        Files.writeString(authoring, CocoAnnotationData.serializeCoco(data).toPrettyString())
+        val folder = root.resolve("assets/templates")
+        val crop = folder.resolve("button_64x48_0_0.png")
+        png(crop, 64, 48)
+        val runtime = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
+        val sources = listOf(RuntimeTemplateSources.Source(root, listOf(authoring), folder))
+        for ((case, bytes) in TestJpegImages.damaged(TestJpegImages.valid())) {
+            Files.write(source, bytes)
+            assertNull(RuntimeTemplateSources.originalForSplit(runtime, listOf(authoring)), "$case must never open a synthesized original")
+            Files.write(crop, bytes)
+            val error = assertFailsWith<IllegalArgumentException>(case) { RuntimeTemplateSources.loadSplit(folder, root) }
+            assertTrue(error.message.orEmpty().contains("Corrupt JPEG data:"), case)
+            val diagnostics = mutableListOf<Throwable>()
+            val fallback = RuntimeTemplateSources.load(sources) { _, failure -> diagnostics += failure }.getValue("button")
+            assertEquals(source, fallback.imagePath, case)
+            assertNull(fallback.referenceGeometry, case)
+            assertEquals(1, diagnostics.size, case)
+        }
+    }
+
+    @Test
+    fun `JPEG metadata warnings and a missing EOI after full pixels remain valid for runtime and lookup`() {
+        val root = TestTmp.create("runtime-jpeg-compatible-warnings").toPath()
+        val source = Files.createDirectories(root.resolve("ok_templates")).resolve("original.jpg")
+        val authoring = source.resolveSibling("coco_annotations.json")
+        val data = CocoData(mutableListOf(CocoImage(1, "original.jpg", 64, 48)),
+            mutableListOf(CocoAnnotation(1, 1, 1, intArrayOf(0, 0, 64, 48), 64 * 48)), mutableListOf(CocoCategory(1, "button")))
+        Files.writeString(authoring, CocoAnnotationData.serializeCoco(data).toPrettyString())
+        val folder = Files.createDirectories(root.resolve("assets/templates"))
+        val crop = folder.resolve("button_64x48_0_0.png")
+        val valid = TestJpegImages.valid()
+        val reference = assertNotNull(ImageIO.read(ByteArrayInputStream(valid)))
+        try {
+            for ((case, bytes) in TestJpegImages.accepted(valid)) {
+                Files.write(source, bytes)
+                Files.write(crop, bytes)
+                val feature = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
+                assertEquals(64 to 48, feature.width to feature.height, case)
+                val original = assertNotNull(RuntimeTemplateSources.originalForSplit(feature, listOf(authoring)), case)
+                assertEquals(source, original.imagePath, case)
+                val decoded = RuntimeTemplateSources.readCompleteImage(source)
+                try {
+                    assertContentEquals(reference.getRGB(0, 0, 64, 48, null, 0, 64), decoded.getRGB(0, 0, 64, 48, null, 0, 64), case)
+                } finally { decoded.flush() }
+            }
+        } finally { reference.flush() }
     }
 
     @Test
@@ -283,16 +342,12 @@ class RuntimeTemplateSourcesTest {
     fun `aliases of the same authoring COCO retain one editable source`() {
         val root = TestTmp.create("runtime-split-source-alias").toPath()
         val authoring = source(root)
-        val alias = runCatching {
-            Files.createSymbolicLink(authoring.resolveSibling("coco_alias.json"), authoring)
-        }.getOrElse { authoring.parent.resolve("../ok_templates/coco_annotations.json") }
-        val directoryAlias = runCatching {
-            Files.createSymbolicLink(root.resolve("templates_alias"), authoring.parent).resolve("coco_annotations.json")
-        }.getOrNull()
+        val alias = symbolicLink(authoring.resolveSibling("coco_alias.json"), authoring)
+        val directoryAlias = symbolicLink(root.resolve("templates_alias"), authoring.parent).resolve("coco_annotations.json")
         val folder = root.resolve("assets/templates")
         png(folder.resolve("button_20x12_2_3.png"), 4, 2)
         val runtime = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
-        val original = assertNotNull(RuntimeTemplateSources.originalForSplit(runtime, listOfNotNull(authoring, alias, directoryAlias)))
+        val original = assertNotNull(RuntimeTemplateSources.originalForSplit(runtime, listOf(authoring, alias, directoryAlias)))
         assertEquals(authoring.toRealPath(), original.sourceAnnotationFile)
         val editable = assertNotNull(RuntimeTemplateSources.originalNavigation(original.imagePath, listOf(original.imagePath),
             original.annotationId, original.sourceAnnotationFile, alias))

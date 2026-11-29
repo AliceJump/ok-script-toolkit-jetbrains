@@ -114,15 +114,33 @@ object RuntimeTemplateSources {
             require(readers.hasNext()) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
             val reader = readers.next()
             try {
+                val jpegWarnings = mutableListOf<String>()
+                if (reader.formatName.equals("JPEG", ignoreCase = true)) {
+                    reader.addIIOReadWarningListener { _, warning -> jpegWarnings += warning }
+                }
                 reader.input = input
                 // Header dimensions alone also succeed for broken/truncated pixel data.
                 // Decode before this source is allowed to shadow a working Packed entry.
-                requireNotNull(reader.read(0)) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
+                val image = requireNotNull(reader.read(0)) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
+                val damaged = jpegWarnings.filterNot(::harmlessJpegWarning)
+                if (damaged.isNotEmpty()) {
+                    image.flush()
+                    throw IllegalArgumentException("${OkScriptToolkitBundle.message("templateAsset.splitReadImage", file)}: ${damaged.joinToString("; ")}")
+                }
+                image
             } finally { reader.dispose() }
         }
     } catch (error: IOException) {
         throw IllegalArgumentException(OkScriptToolkitBundle.message("templateAsset.splitReadImage", file), error)
     }
+
+    private fun harmlessJpegWarning(warning: String): Boolean = warning in setOf(
+        // JDK 21 / native cv2 decode identical full pixels when only EOI is absent.
+        // Missing entropy additionally emits a corrupt-data warning and is rejected.
+        "Truncated File - Missing EOI marker",
+        "Embedded color profile is invalid; ignored",
+        "JFIF markers not allowed in JFIF JPEG thumbnail; ignored",
+    ) || Regex("Corrupt JPEG data: [0-9]+ extraneous bytes before marker 0xd9").matches(warning)
 
     private fun validatePngStream(input: ImageInputStream, file: Path) {
         val signature = ByteArray(8)

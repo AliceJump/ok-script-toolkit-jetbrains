@@ -6,6 +6,8 @@ import java.nio.file.Path
 
 /** Publishing is limited to the two offered asset targets; runtime configuration is never rewritten. */
 internal object TemplatePublishPolicy {
+    data class OutputPath(val file: Path, val physical: Path)
+
     sealed interface PackedWarning {
         data class ActiveSplit(val folder: Path, val identity: Path = folder.toRealPath()) : PackedWarning
         data class InvalidSplit(val folder: Path, val reason: String) : PackedWarning
@@ -24,6 +26,8 @@ internal object TemplatePublishPolicy {
         data class InvalidEnumPath(val file: Path) : Validation
         data class EnumChanged(val file: Path) : Validation
         data class PositionSplitConflict(val folder: Path) : Validation
+        data class PositionOutputConflict(val file: Path, val templateOutput: Path) : Validation
+        data object PositionOutputsChanged : Validation
         data object PositionConfigUnavailable : Validation
         data class InvalidPositionPath(val file: Path, val reason: String) : Validation
     }
@@ -51,10 +55,11 @@ internal object TemplatePublishPolicy {
         }
         for (folder in protectedSplitFolders(root, config)) {
             try {
-                val split = physicalPath(folder)
+                val split = outputPath(folder)
                 for (name in listOf("images", "coco_annotations.json")) {
-                    val output = physicalPath(root.resolve(targetName).resolve(name))
-                    if (output.startsWith(split) || split.startsWith(output)) return Validation.PackedSplitConflict(folder)
+                    val output = outputPath(root.resolve(targetName).resolve(name))
+                    if (overlap(output, split) || templatePathLinkInside(folder, output.physical, followOpaqueDirectories = true) != null)
+                        return Validation.PackedSplitConflict(folder)
                 }
             } catch (error: Exception) {
                 return Validation.InvalidPackedSource(PackedWarning.InvalidSplit(folder, error.message ?: error.javaClass.simpleName))
@@ -70,24 +75,59 @@ internal object TemplatePublishPolicy {
     }
 
     /** Combined publishing must protect every active Split source before any position output is written. */
-    fun validatePositionOutputs(root: Path, files: List<Path>, config: WindowConfig?): Validation {
+    fun validatePositionOutputs(root: Path, files: List<Path>, config: WindowConfig?,
+                                templateOutputs: List<Path> = emptyList()): Validation {
+        val outputs = mutableListOf<OutputPath>()
+        for (file in files) try {
+            outputs += outputPath(file)
+        } catch (error: Exception) {
+            return Validation.InvalidPositionPath(file, error.message ?: error.javaClass.simpleName)
+        }
+        return validatePositionPaths(root, outputs, config, templateOutputs)
+    }
+
+    /** Validate the exact paths that the combined flow will retain for its final synchronous guard. */
+    fun validatePositionPaths(root: Path, files: List<OutputPath>, config: WindowConfig?,
+                              templateOutputs: List<Path>): Validation {
         if (files.isEmpty()) return Validation.Ready
         if (config == null) return Validation.PositionConfigUnavailable
+        return validatePositionPaths(files, protectedSplitFolders(root, config), templateOutputs)
+    }
+
+    /** The final position guard reuses probed logical sources and resolves their current physical paths. */
+    fun validatePositionPaths(files: List<OutputPath>, splitFolders: List<Path>, templateOutputs: List<Path>): Validation {
         for (file in files) {
             try {
-                val output = physicalPath(file)
-                for (folder in protectedSplitFolders(root, config)) {
-                    val source = physicalPath(folder)
-                    if (output.startsWith(source) || source.startsWith(output)) return Validation.PositionSplitConflict(folder)
+                for (folder in splitFolders) {
+                    if (overlap(file, outputPath(folder)) || templatePathLinkInside(folder, file.physical, followOpaqueDirectories = true) != null)
+                        return Validation.PositionSplitConflict(folder)
+                }
+                for (output in templateOutputs) {
+                    val templateOutput = outputPath(output)
+                    if (overlap(file, templateOutput) ||
+                        templatePathLinkInside(file.file, templateOutput.physical, followOpaqueDirectories = true) != null ||
+                        templatePathLinkInside(output, file.physical, followOpaqueDirectories = true) != null)
+                        return Validation.PositionOutputConflict(file.file, output)
                 }
             } catch (error: Exception) {
-                return Validation.InvalidPositionPath(file, error.message ?: error.javaClass.simpleName)
+                return Validation.InvalidPositionPath(file.file, error.message ?: error.javaClass.simpleName)
             }
         }
         return Validation.Ready
     }
 
-    private fun protectedSplitFolders(root: Path, config: WindowConfig?): List<Path> = listOfNotNull(
+    fun outputPath(file: Path): OutputPath = OutputPath(file.toAbsolutePath().normalize(), physicalPath(file))
+
+    fun outputPathsMatch(approved: List<OutputPath>, actual: List<Path>): Boolean = approved.size == actual.size &&
+        approved.zip(actual).all { (previous, file) -> previous == outputPath(file) }
+
+    /** Replacing a directory removes links inside its namespace even if they lead to a safe physical source. */
+    private fun overlap(first: OutputPath, second: OutputPath): Boolean =
+        listOf(first.file, first.physical).any { left ->
+            listOf(second.file, second.physical).any { right -> left.startsWith(right) || right.startsWith(left) }
+        }
+
+    fun protectedSplitFolders(root: Path, config: WindowConfig?): List<Path> = listOfNotNull(
         if (config == null) root.resolve("assets/templates") else splitFolder(root, "assets", config),
         splitFolder(root, "ok_tasks/assets", config),
     )

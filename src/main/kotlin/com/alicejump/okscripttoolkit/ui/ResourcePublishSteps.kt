@@ -12,11 +12,16 @@ internal data class ResourcePublishPlans<T : Any, P : Any>(val template: T?, val
 internal class TemplatePublishReservationHolder : AutoCloseable {
     private var reservation: TemplateExportReservation? = null
 
+    fun covers(plan: TemplatePublishPlan): Boolean {
+        val additional = if (plan.format == TemplateExportFormat.SPLIT) listOf(plan.target.resolve("templates")) else emptyList()
+        val keys = (listOfNotNull(plan.target, plan.enumFile?.let(Path::of)) + additional).map(::resolveTemplatePhysicalPath)
+        return reservation?.let { current -> keys.all { key -> current.keys.any { key.startsWith(it) } } } == true
+    }
+
     fun reserve(plan: TemplatePublishPlan) {
         val enum = plan.enumFile?.let(Path::of)
         val additional = if (plan.format == TemplateExportFormat.SPLIT) listOf(plan.target.resolve("templates")) else emptyList()
-        val keys = (listOfNotNull(plan.target, enum) + additional).map(::resolveTemplatePhysicalPath)
-        if (reservation?.let { current -> keys.all { key -> current.keys.any { key.startsWith(it) } } } == true) return
+        if (covers(plan)) return
         close()
         reservation = TemplateExportLocks.reserve(plan.target, enum, additional)
     }

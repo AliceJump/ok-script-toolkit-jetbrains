@@ -2,13 +2,13 @@ package com.alicejump.okscripttoolkit.core
 
 import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import com.alicejump.okscripttoolkit.TestTmp
+import com.alicejump.okscripttoolkit.TestFileLinks.createSymbolicLink as symbolicLink
+import com.alicejump.okscripttoolkit.assertNoTemplateStaging
 import com.intellij.openapi.project.Project
 import java.awt.image.BufferedImage
 import java.lang.reflect.Proxy
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.FileSystemException
-import org.junit.jupiter.api.Assumptions.assumeTrue
 import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -17,15 +17,6 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class TemplateAssetDataServicePublishRevisionTest {
-    private fun symbolicLink(link: Path, target: Path): Path = try { Files.createSymbolicLink(link, target) }
-    catch (error: UnsupportedOperationException) { assumeTrue(false, "symbolic links are not supported: $error"); throw error }
-    catch (error: FileSystemException) {
-        val reason = error.reason.orEmpty().lowercase()
-        if (reason.contains("not supported") || (System.getProperty("os.name").startsWith("Windows") && reason.contains("privilege"))) {
-            assumeTrue(false, "symbolic links are unavailable: $error")
-        }
-        throw error
-    }
     private data class Fixture(val root: Path, val assets: Path, val service: TemplateAssetDataService)
 
     private fun fixture(): Fixture {
@@ -87,7 +78,7 @@ class TemplateAssetDataServicePublishRevisionTest {
         for (existing in listOf(false, true)) {
             val f = fixture()
             val images = f.assets.resolve("images")
-            val alias = runCatching { Files.createSymbolicLink(f.root.resolve("images-alias"), images) }.getOrNull() ?: return
+            val alias = symbolicLink(f.root.resolve("images-alias"), images)
             val enumFile = alias.resolve("Labels.py")
             if (existing) Files.writeString(enumFile, "old enum")
             val reviewed = readTemplateFileRevision(enumFile)
@@ -102,8 +93,8 @@ class TemplateAssetDataServicePublishRevisionTest {
         val f = fixture()
         val directory = Files.createDirectories(f.root.resolve("enum-directory"))
         val actualParent = Files.createDirectories(directory.resolve("sub"))
-        val alias = runCatching { Files.createSymbolicLink(f.root.resolve("enum-alias"), directory) }.getOrNull() ?: return
-        Files.createSymbolicLink(directory.resolve("again"), Path.of("../enum-alias/sub"))
+        val alias = symbolicLink(f.root.resolve("enum-alias"), directory)
+        symbolicLink(directory.resolve("again"), Path.of("../enum-alias/sub"))
         val enumFile = alias.resolve("again/NewLabels.py")
         assertEquals(TemplateFileRevision.Missing, readTemplateFileRevision(enumFile))
         f.service.saveToAssets(f.assets.toString(), true, enumFile.toString(), TemplateExportFormat.PACKED,
@@ -119,9 +110,9 @@ class TemplateAssetDataServicePublishRevisionTest {
             val f = fixture()
             val images = f.assets.resolve("images")
             val physicalImages = Files.move(images, f.root.resolve("physical-images"))
-            if (runCatching { Files.createSymbolicLink(images, physicalImages) }.isFailure) return
+            symbolicLink(images, physicalImages)
             val enumParent = if (independentAlias)
-                Files.createSymbolicLink(f.root.resolve("enum-alias"), physicalImages) else images
+                symbolicLink(f.root.resolve("enum-alias"), physicalImages) else images
             val enumFile = Files.writeString(enumParent.resolve("Labels.py"), "original enum")
             val reviewed = readTemplateFileRevision(enumFile)
             var progressCalls = 0
@@ -135,7 +126,7 @@ class TemplateAssetDataServicePublishRevisionTest {
             assertEquals(physicalImages, Files.readSymbolicLink(images))
             assertEquals("original enum", Files.readString(enumFile))
             assertOriginalOutputs(f)
-            assertEquals(null, exportStage(f.assets))
+            assertNoTemplateStaging(f.root)
         }
     }
 
@@ -145,7 +136,7 @@ class TemplateAssetDataServicePublishRevisionTest {
             val f = fixture()
             val images = f.assets.resolve("images")
             val actualParent = Files.createDirectories(images.resolve("real"))
-            val alias = runCatching { Files.createSymbolicLink(images.resolve("alias"), actualParent) }.getOrNull() ?: return
+            val alias = symbolicLink(images.resolve("alias"), actualParent)
             val enumFile = alias.resolve("Labels.py")
             if (existing) Files.writeString(enumFile, "original enum")
             val reviewed = readTemplateFileRevision(enumFile)
@@ -161,7 +152,7 @@ class TemplateAssetDataServicePublishRevisionTest {
             assertEquals(existing, Files.exists(enumFile))
             if (existing) assertEquals("original enum", Files.readString(enumFile))
             assertOriginalOutputs(f)
-            assertEquals(null, exportStage(f.assets))
+            assertNoTemplateStaging(f.root)
         }
     }
 
@@ -184,7 +175,7 @@ class TemplateAssetDataServicePublishRevisionTest {
         assertTrue(injected)
         assertOriginalOutputs(f)
         assertEquals("external enum", Files.readString(enumFile))
-        assertEquals(null, exportStage(f.assets))
+        assertNoTemplateStaging(f.root)
     }
 
     @Test
@@ -237,7 +228,7 @@ class TemplateAssetDataServicePublishRevisionTest {
                             entries.anyMatch { it.fileName.toString().startsWith(".ok-toolkit-split-") }
                         })
                         Files.delete(alias)
-                        Files.createSymbolicLink(alias, second)
+                        symbolicLink(alias, second)
                         validated = true
                     }) { _, _ -> }
             }
@@ -245,7 +236,7 @@ class TemplateAssetDataServicePublishRevisionTest {
             assertOriginalOutputs(f)
             for (directory in listOf(first, second)) assertEquals(emptyList(), Files.list(directory).use { it.toList() },
                 "neither alias target may receive an enum or orphaned staging")
-            assertEquals(null, exportStage(f.assets))
+            assertNoTemplateStaging(f.root)
         }
     }
 
@@ -261,7 +252,7 @@ class TemplateAssetDataServicePublishRevisionTest {
                 f.service.saveToAssets(alias.toString(), true, enumFile.toString(), format,
                     expectedEnumRevision = TemplateFileRevision.Missing, enumClassName = "ApprovedLabels", beforeCommit = {
                         Files.delete(alias)
-                        Files.createSymbolicLink(alias, other)
+                        symbolicLink(alias, other)
                     }) { _, _ -> }
             }
             assertEquals(OkScriptToolkitBundle.message(if (format == TemplateExportFormat.SPLIT)
@@ -270,7 +261,7 @@ class TemplateAssetDataServicePublishRevisionTest {
             assertFalse(Files.exists(enumFile))
             assertEquals(listOf("keep.txt"), Files.list(other).use { entries -> entries.map { it.fileName.toString() }.toList() })
             assertEquals("external target", Files.readString(other.resolve("keep.txt")))
-            assertFalse(Files.walk(f.assets).use { entries -> entries.anyMatch { it.fileName.toString().startsWith(".ok-toolkit-") } })
+            assertNoTemplateStaging(f.root)
         }
     }
 
@@ -289,7 +280,7 @@ class TemplateAssetDataServicePublishRevisionTest {
                 f.service.saveToAssets(f.assets.toString(), true, enumFile.toString(), format,
                     expectedEnumRevision = TemplateFileRevision.Missing, enumClassName = "ApprovedLabels", beforeCommit = {
                         Files.delete(requested)
-                        Files.createSymbolicLink(requested, replacement)
+                        symbolicLink(requested, replacement)
                     }) { _, _ -> }
             }
             assertEquals(OkScriptToolkitBundle.message(if (format == TemplateExportFormat.SPLIT)
@@ -300,7 +291,7 @@ class TemplateAssetDataServicePublishRevisionTest {
             assertEquals("old packed annotations", Files.readString(f.assets.resolve("coco_annotations.json")))
             assertEquals(listOf("keep.txt"), Files.list(replacement).use { entries -> entries.map { it.fileName.toString() }.toList() })
             assertFalse(Files.exists(enumFile))
-            assertEquals(null, exportStage(f.assets))
+            assertNoTemplateStaging(f.root)
         }
     }
 }

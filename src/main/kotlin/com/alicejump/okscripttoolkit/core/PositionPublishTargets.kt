@@ -177,12 +177,24 @@ object ConfigurablePositionPublisher {
         selection: PositionPublisherService.Selection,
         relativeTarget: String,
         overwriteHandwritten: Boolean = false,
+        beforeWrite: (List<Path>) -> Unit = {},
+    ): PositionPublisherService.Result = publish(format, relativeTarget, overwriteHandwritten,
+        { project.service<PositionPublisherService>().collect(selection) },
+        { project.service<OkProjectDataService>().rootPath() }, beforeWrite)
+
+    /** Keep the real collect-to-write boundary testable without replacing the position serializers or writers. */
+    internal fun publish(
+        format: PositionPublisherService.Format,
+        relativeTarget: String,
+        overwriteHandwritten: Boolean,
+        collect: () -> PositionResource.PublishResult,
+        currentRoot: () -> Path?,
+        beforeWrite: (List<Path>) -> Unit = {},
     ): PositionPublisherService.Result {
-        val published = project.service<PositionPublisherService>().collect(selection)
+        val published = collect()
         if (published.errors.isNotEmpty()) return PositionPublisherService.Result(errors = published.errors)
         if (published.positions.isEmpty()) return PositionPublisherService.Result(errors = listOf("empty"))
-        val root = project.service<OkProjectDataService>().rootPath()
-            ?: return PositionPublisherService.Result(errors = listOf("root"))
+        val root = currentRoot() ?: return PositionPublisherService.Result(errors = listOf("root"))
 
         return when (format) {
             PositionPublisherService.Format.JSON -> {
@@ -191,6 +203,7 @@ object ConfigurablePositionPublisher {
                 if (jsonTargetRequiresOverwriteConfirmation(relativeTarget, Files.isRegularFile(target)) && !overwriteHandwritten) {
                     return PositionPublisherService.Result(conflicts = listOf(target))
                 }
+                beforeWrite(listOf(target))
                 if (!writeAnnotationText(target, PositionResource.serializeJson(published))) {
                     PositionPublisherService.Result(errors = listOf("write"))
                 } else {
@@ -214,6 +227,7 @@ object ConfigurablePositionPublisher {
                     return PositionPublisherService.Result(conflicts = conflicts)
                 }
 
+                beforeWrite(listOf(screen, map))
                 val transaction = ResourceFileTransaction.capture(listOf(screen, map))
                     ?: return PositionPublisherService.Result(errors = listOf("backup"))
                 if (!writeAnnotationText(screen, PositionResource.serializeScreenRatioPython())) {

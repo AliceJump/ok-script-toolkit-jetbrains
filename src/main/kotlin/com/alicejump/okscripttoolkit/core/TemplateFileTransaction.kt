@@ -27,8 +27,9 @@ internal fun templateDirectoryIsLink(file: Path): Boolean {
     return attributes.isSymbolicLink || opaqueDirectoryLink(attributes)
 }
 
-/** Follow each link so an outside alias cannot conceal a dependency inside the replaced folder. */
-internal fun templatePathLinkInside(file: Path, directory: Path): Path? {
+/** Enum writes remain strict; read-only policy checks can follow an opaque directory's final target. */
+internal fun templatePathLinkInside(file: Path, directory: Path, followOpaqueDirectories: Boolean = false,
+    isOpaqueDirectoryLink: (BasicFileAttributes) -> Boolean = ::opaqueDirectoryLink): Path? {
     val absolute = file.toAbsolutePath().normalize()
     var current = absolute.root
     val pending = java.util.ArrayDeque(absolute.map(Path::toString))
@@ -40,11 +41,18 @@ internal fun templatePathLinkInside(file: Path, directory: Path): Path? {
         val entry = current.resolve(component)
         val attributes = try { Files.readAttributes(entry, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
         catch (_: NoSuchFileException) { return null }
-        if (attributes.isSymbolicLink || opaqueDirectoryLink(attributes)) {
+        val opaque = isOpaqueDirectoryLink(attributes)
+        if (attributes.isSymbolicLink || opaque) {
             val physicalEntry = entry.parent.toRealPath().resolve(entry.fileName)
             if (physicalEntry.startsWith(directory)) return physicalEntry
-            require(!opaqueDirectoryLink(attributes)) {
-                OkScriptToolkitBundle.message("templateAsset.exportEnumOpaqueLink", physicalEntry)
+            if (opaque) {
+                require(followOpaqueDirectories) {
+                    OkScriptToolkitBundle.message("templateAsset.exportEnumOpaqueLink", physicalEntry)
+                }
+                // NIO exposes no junction target string. This mode checks the observable
+                // entry and final target, without claiming to inspect hidden intermediate hops.
+                current = entry.toRealPath()
+                continue
             }
             if (!visited.add(physicalEntry)) entry.toRealPath() // The final enum may not exist yet.
             val target = Files.readSymbolicLink(entry)

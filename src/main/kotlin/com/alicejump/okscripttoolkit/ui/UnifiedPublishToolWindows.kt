@@ -136,11 +136,18 @@ private object UnifiedPublishController {
         if (!dialog.showAndGet()) return
         val selection = dialog.selection()
         val reservations = TemplatePublishReservationHolder()
+        var preparedTemplate: TemplatePublishPlan? = null
         try {
             publishSelectedResources(selection.template, selection.hasPositions,
                 { TemplatePublishFlow.configure(project) },
                 { PositionPublishFlow.configure(project, selection.rect, selection.point) },
-                { plan, beforeWrite -> PositionPublishFlow.publish(project, selection.rect, selection.point, plan, beforeWrite) },
+                { plan, beforeWrite -> PositionPublishFlow.publish(project, selection.rect, selection.point, plan, beforeWrite) { files ->
+                    val template = preparedTemplate
+                    val validation = template?.validatePositionWrite({ project.service<OkProjectDataService>().rootPath() }, files,
+                        { reservations.covers(template) }) ?: TemplatePublishPolicy.Validation.Ready
+                    if (validation != TemplatePublishPolicy.Validation.Ready) TemplatePublishFlow.showBlocked(project, validation)
+                    validation == TemplatePublishPolicy.Validation.Ready
+                } },
                 {
                     val reservation = reservations.take()
                     try { publishTemplate(project, it, selection.hasPositions, onComplete, reservation) }
@@ -166,6 +173,7 @@ private object UnifiedPublishController {
                             else -> {
                                 try {
                                     if (template != null && plans.positions != null) reservations.reserve(template)
+                                    preparedTemplate = template
                                     ResourcePublishPlans(template, plans.positions)
                                 } catch (error: Exception) {
                                     notify(project, error.message ?: error.toString(), NotificationType.ERROR)

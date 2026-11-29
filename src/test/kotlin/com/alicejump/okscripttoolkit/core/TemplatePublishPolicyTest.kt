@@ -1,6 +1,7 @@
 package com.alicejump.okscripttoolkit.core
 
 import com.alicejump.okscripttoolkit.TestTmp
+import com.alicejump.okscripttoolkit.TestFileLinks
 import java.awt.image.BufferedImage
 import java.nio.file.Files
 import java.nio.file.Path
@@ -85,16 +86,22 @@ class TemplatePublishPolicyTest {
     }
 
     @Test
-    fun `position protection resolves physical aliases and checks actual files rather than their whole parent folder`() {
+    fun `position protection resolves physical aliases`() {
         val root = TestTmp.create("template-position-source-alias").toPath()
         val runtime = Files.createDirectories(root.resolve("runtime"))
-        val alias = runCatching { Files.createSymbolicLink(root.resolve("alias"), runtime) }.getOrNull() ?: return
+        val alias = TestFileLinks.createSymbolicLink(root.resolve("alias"), runtime)
         val config = WindowConfig(templateFolder = "runtime", templateFolderDeclared = true)
         assertIs<TemplatePublishPolicy.Validation.PositionSplitConflict>(TemplatePublishPolicy.validatePositionOutputs(root,
             listOf(alias.resolve("missing/positions.json")), config))
         assertIs<TemplatePublishPolicy.Validation.PositionSplitConflict>(TemplatePublishPolicy.validatePositionOutputs(root,
             listOf(runtime.resolve("ScreenRatio.py"), runtime.resolve("PositionMap.py")),
             WindowConfig(templateFolder = "alias", templateFolderDeclared = true)))
+    }
+
+    @Test
+    fun `ordinary position siblings remain valid independently of symbolic link support`() {
+        val root = TestTmp.create("template-position-source-siblings").toPath()
+        val config = WindowConfig(templateFolder = "runtime", templateFolderDeclared = true)
         assertEquals(TemplatePublishPolicy.Validation.Ready, TemplatePublishPolicy.validatePositionOutputs(root,
             listOf(root.resolve("ScreenRatio.py"), root.resolve("PositionMap.py")), config),
             "sibling position files do not replace a nested active directory")
@@ -204,7 +211,7 @@ class TemplatePublishPolicyTest {
         val second = root.resolve("second")
         png(first.resolve("button_20x12_2_3.png"))
         png(second.resolve("button_20x12_2_3.png"))
-        val alias = runCatching { Files.createSymbolicLink(root.resolve("active"), first) }.getOrNull() ?: return
+        val alias = TestFileLinks.createSymbolicLink(root.resolve("active"), first)
         val config = WindowConfig(templateFolder = "active", templateFolderDeclared = true)
         val initial = assertIs<TemplatePublishPolicy.Validation.ConfirmPacked>(
             TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, config))
@@ -249,7 +256,7 @@ class TemplatePublishPolicyTest {
     fun `enum conflict checks resolve aliases of both the enum and configured source`() {
         val root = TestTmp.create("template-publish-enum-alias").toPath()
         val actual = Files.createDirectories(root.resolve("runtime"))
-        val alias = runCatching { Files.createSymbolicLink(root.resolve("alias"), actual) }.getOrNull() ?: return
+        val alias = TestFileLinks.createSymbolicLink(root.resolve("alias"), actual)
         val config = WindowConfig(templateFolder = "runtime", templateFolderDeclared = true)
         assertIs<TemplatePublishPolicy.Validation.EnumSplitConflict>(
             TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, config,
@@ -285,7 +292,7 @@ class TemplatePublishPolicyTest {
         val root = TestTmp.create("template-packed-source-alias").toPath()
         val runtime = Files.createDirectories(root.resolve("runtime"))
         Files.createDirectories(root.resolve("assets"))
-        val images = runCatching { Files.createSymbolicLink(root.resolve("assets/images"), runtime) }.getOrNull() ?: return
+        val images = TestFileLinks.createSymbolicLink(root.resolve("assets/images"), runtime)
         assertIs<TemplatePublishPolicy.Validation.PackedSplitConflict>(TemplatePublishPolicy.validate(root, "assets",
             TemplateExportFormat.PACKED, WindowConfig(templateFolder = "runtime", templateFolderDeclared = true)))
         assertEquals(TemplatePublishPolicy.Validation.Ready, TemplatePublishPolicy.validate(root, "assets",
@@ -306,7 +313,7 @@ class TemplatePublishPolicyTest {
         val runtime = Files.createDirectories(root.resolve("runtime"))
         val referenced = Files.writeString(runtime.resolve("existing.json"), "existing source content")
         Files.createDirectories(root.resolve("assets"))
-        val coco = runCatching { Files.createSymbolicLink(root.resolve("assets/coco_annotations.json"), referenced) }.getOrNull() ?: return
+        val coco = TestFileLinks.createSymbolicLink(root.resolve("assets/coco_annotations.json"), referenced)
         assertIs<TemplatePublishPolicy.Validation.PackedSplitConflict>(TemplatePublishPolicy.validate(root, "assets",
             TemplateExportFormat.PACKED, WindowConfig(templateFolder = "runtime", templateFolderDeclared = true)),
             "COCO output inside an active folder must be checked even when images is elsewhere")
@@ -319,5 +326,68 @@ class TemplatePublishPolicyTest {
             TemplateExportFormat.PACKED, WindowConfig(templateFolderDeclared = true)),
             "the fixed custom source may also alias the Packed COCO output directory")
         assertEquals("existing source content", Files.readString(referenced))
+    }
+
+    @Test
+    fun `Packed protects configured source links inside replaced outputs even when their data is elsewhere`() {
+        for (target in listOf("assets", "ok_tasks/assets")) for (entry in listOf("images", "coco_annotations.json")) {
+            val root = TestTmp.create("template-packed-lexical-source").toPath()
+            val safe = Files.createDirectories(root.resolve("shared-templates"))
+            png(safe.resolve("button_20x12_2_3.png"))
+            val replaced = Files.createDirectories(root.resolve(target).resolve(entry))
+            val source = TestFileLinks.createSymbolicLink(replaced.resolve("runtime"), safe)
+            val outsideAlias = TestFileLinks.createSymbolicLink(root.resolve("outside-alias"), source)
+            for (configured in listOf(source, outsideAlias)) {
+                val validation = assertIs<TemplatePublishPolicy.Validation.PackedSplitConflict>(
+                    TemplatePublishPolicy.validate(root, target, TemplateExportFormat.PACKED,
+                        WindowConfig(templateFolder = configured.toString(), templateFolderDeclared = true),
+                        setOf(TemplatePublishPolicy.PackedWarning.ActiveSplit(safe))))
+                assertEquals(configured, validation.folder)
+            }
+            assertTrue(Files.isSymbolicLink(source))
+            assertTrue(Files.isRegularFile(safe.resolve("button_20x12_2_3.png")))
+        }
+    }
+
+    @Test
+    fun `combined output checks include enum and both Packed outputs but allow distinct sibling files`() {
+        val root = TestTmp.create("template-position-output-set").toPath()
+        val images = root.resolve("assets/images")
+        val coco = root.resolve("assets/coco_annotations.json")
+        val packedOutputs = listOf(images, coco)
+        for (file in listOf(coco, images.resolve("positions.json"), images.resolve("ScreenRatio.py"), images.resolve("PositionMap.py"))) {
+            val rejected = assertIs<TemplatePublishPolicy.Validation.PositionOutputConflict>(
+                TemplatePublishPolicy.validatePositionOutputs(root, listOf(file), WindowConfig(), packedOutputs))
+            assertEquals(file, rejected.file)
+            assertEquals(if (file == coco) coco else images, rejected.templateOutput)
+        }
+        for (name in listOf("positions.json", "ScreenRatio.py", "PositionMap.py")) {
+            val file = root.resolve("output").resolve(name)
+            assertIs<TemplatePublishPolicy.Validation.PositionOutputConflict>(
+                TemplatePublishPolicy.validatePositionOutputs(root, listOf(file), WindowConfig(), listOf(file)))
+        }
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validatePositionOutputs(root,
+                listOf(root.resolve("output/ScreenRatio.py"), root.resolve("output/PositionMap.py")), WindowConfig(),
+                packedOutputs + listOf(root.resolve("output/Labels.py"))))
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validatePositionOutputs(root, listOf(root.resolve("assets/positions.json")), WindowConfig(), packedOutputs))
+    }
+
+    @Test
+    fun `combined output conflicts resolve aliases of JSON and both Python destinations and intermediate links`() {
+        val root = TestTmp.create("template-position-output-alias").toPath()
+        val shared = Files.createDirectories(root.resolve("shared"))
+        val alias = TestFileLinks.createSymbolicLink(root.resolve("output"), shared)
+        for (name in listOf("positions.json", "ScreenRatio.py", "PositionMap.py")) {
+            assertIs<TemplatePublishPolicy.Validation.PositionOutputConflict>(
+                TemplatePublishPolicy.validatePositionOutputs(root, listOf(alias.resolve(name)), WindowConfig(), listOf(shared.resolve(name))))
+        }
+        val images = Files.createDirectories(root.resolve("assets/images"))
+        val internal = TestFileLinks.createSymbolicLink(images.resolve("runtime"), shared)
+        val outside = TestFileLinks.createSymbolicLink(root.resolve("outside"), internal)
+        assertIs<TemplatePublishPolicy.Validation.PositionOutputConflict>(
+            TemplatePublishPolicy.validatePositionOutputs(root, listOf(outside.resolve("positions.json")), WindowConfig(), listOf(images)),
+            "a safe final destination is still lost to the user when Packed removes a visible intermediate output link")
     }
 }

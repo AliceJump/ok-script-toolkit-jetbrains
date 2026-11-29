@@ -1,17 +1,19 @@
 package com.alicejump.okscripttoolkit.core
 
 import com.alicejump.okscripttoolkit.TestTmp
+import com.alicejump.okscripttoolkit.TestFileLinks.createSymbolicLink as symbolicLink
+import com.alicejump.okscripttoolkit.TestJpegImages
+import com.alicejump.okscripttoolkit.assertNoTemplateStaging
 import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import com.intellij.openapi.project.Project
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
+import java.io.ByteArrayInputStream
 import java.io.DataOutputStream
 import java.lang.reflect.Proxy
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.FileSystemException
-import org.junit.jupiter.api.Assumptions.assumeTrue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -29,16 +31,6 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class SplitTemplateExportTest {
-    private fun symbolicLink(link: Path, target: Path): Path = try { Files.createSymbolicLink(link, target) }
-    catch (error: UnsupportedOperationException) { assumeTrue(false, "symbolic links are not supported: $error"); throw error }
-    catch (error: FileSystemException) {
-        val reason = error.reason.orEmpty().lowercase()
-        if (reason.contains("not supported") || (System.getProperty("os.name").startsWith("Windows") && reason.contains("privilege"))) {
-            assumeTrue(false, "symbolic links are unavailable: $error")
-        }
-        throw error
-    }
-
     private data class Fixture(val root: Path, val source: Path, val assets: Path, val data: CocoData, val image: BufferedImage)
 
     private fun fixture(): Fixture {
@@ -63,6 +55,48 @@ class SplitTemplateExportTest {
             output.writeInt(checksum.value.toInt())
         }
         bytes.toByteArray()
+    }
+
+    @Test
+    fun `JPEG pixel corruption stops Split export while harmless warnings preserve the original pixels`() {
+        val f = fixture()
+        val enumFile = f.assets.resolve("Labels.py")
+        val writeEnum: (Path, List<String>) -> Unit = { file, _ -> Files.writeString(file, "generated enum"); Unit }
+        SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum)
+        val output = f.assets.resolve("templates")
+        val oldCrop = Files.list(output).use { it.toList().single() }
+        val oldBytes = Files.readAllBytes(oldCrop)
+        val source = f.source.resolve("source.jpg")
+        val valid = TestJpegImages.valid()
+        f.data.images[0] = CocoImage(1, "source.jpg", TestJpegImages.WIDTH, TestJpegImages.HEIGHT)
+        for ((case, bytes) in TestJpegImages.damaged(valid)) {
+            // ImageIO returns a BufferedImage despite these pixel/marker failures.
+            val permissive = assertNotNull(ImageIO.read(ByteArrayInputStream(bytes)), case)
+            permissive.flush()
+            Files.write(source, bytes)
+            val error = assertFailsWith<IllegalArgumentException>(case) {
+                SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum)
+            }
+            assertTrue(error.message.orEmpty().contains("Corrupt JPEG data:"), "keep the concrete JPEG diagnostic visible: $case")
+            assertContentEquals(oldBytes, Files.readAllBytes(oldCrop), case)
+            assertEquals(listOf(oldCrop), Files.list(output).use { it.toList() }, case)
+            assertEquals("generated enum", Files.readString(enumFile), case)
+            assertContentEquals(bytes, Files.readAllBytes(source), case)
+            assertNoTemplateStaging(f.root)
+        }
+        val expected = assertNotNull(ImageIO.read(ByteArrayInputStream(valid)))
+        try {
+            for ((case, bytes) in TestJpegImages.accepted(valid)) {
+                Files.write(source, bytes)
+                SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum)
+                val crop = assertNotNull(ImageIO.read(output.resolve("保存_1920x1080_按钮_64x48_2_3.png").toFile()))
+                try {
+                    assertEquals(4 to 2, crop.width to crop.height, case)
+                    assertContentEquals(expected.getRGB(2, 3, 4, 2, null, 0, 4), crop.getRGB(0, 0, 4, 2, null, 0, 4), case)
+                } finally { crop.flush() }
+                assertNoTemplateStaging(f.root)
+            }
+        } finally { expected.flush() }
     }
 
     private fun samplePng(color: Int, depth: Int, pixels: List<IntArray>, transparent: IntArray? = null, palette: IntArray? = null): ByteArray {
@@ -298,7 +332,7 @@ class SplitTemplateExportTest {
             assertEquals(listOf(old), Files.list(output).use { it.toList() }, fault)
             if (fault == "removed") assertFalse(Files.exists(enum))
             else assertEquals("external $fault enum", Files.readString(enum))
-            assertFalse(Files.list(f.assets).use { entries -> entries.anyMatch { it.fileName.toString().startsWith(".ok-toolkit-") } })
+            assertNoTemplateStaging(f.root)
             SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enum,
                 writeEnum = { file, _ -> Files.writeString(file, "recovered enum") })
             assertEquals("recovered enum", Files.readString(enum), "failed validation must release every publication resource")
@@ -735,7 +769,7 @@ class SplitTemplateExportTest {
         assertEquals(listOf(oldCrop), Files.list(output).use { it.toList() })
         assertContentEquals(original, Files.readAllBytes(oldCrop))
         assertContentEquals(originalEnum, Files.readAllBytes(enumFile))
-        assertFalse(Files.list(f.root).use { entries -> entries.anyMatch { it.fileName.toString().startsWith(".ok-toolkit-publish-") } })
+        assertNoTemplateStaging(f.root)
     }
 
     @Test
@@ -959,11 +993,8 @@ class SplitTemplateExportTest {
             val f = fixture()
             val sharedFolder = Files.createDirectories(f.root.resolve("shared"))
             val sharedEnum = Files.writeString(sharedFolder.resolve("Features.py"), "old enum")
-            val aliasFolder = f.root.resolve("enum-alias")
-            val aliasedEnum = runCatching {
-                Files.createSymbolicLink(aliasFolder, sharedFolder)
-                aliasFolder.resolve("Features.py")
-            }.getOrElse { sharedFolder.resolve("../shared/Features.py") }
+            // The ordinary lock behavior must run even on hosts without symlink privileges.
+            val aliasedEnum = sharedFolder.resolve("../shared/Features.py")
             val otherTarget = f.root.resolve("other-assets")
             val separateEnum = f.root.resolve("separate/Other.py")
             val project = Proxy.newProxyInstance(Project::class.java.classLoader, arrayOf(Project::class.java)) { _, _, _ -> null } as Project
@@ -1067,12 +1098,47 @@ class SplitTemplateExportTest {
     }
 
     @Test
+    fun `a symbolic enum alias reserves the same physical file`() {
+        val f = fixture()
+        val directory = Files.createDirectories(f.root.resolve("shared-enum"))
+        val file = Files.writeString(directory.resolve("Labels.py"), "original enum")
+        val alias = symbolicLink(f.root.resolve("enum-alias"), directory).resolve("Labels.py")
+        val otherTarget = f.root.resolve("other-assets")
+        TemplateExportLocks.withResources(f.assets, file) {
+            val busy = assertFailsWith<IllegalStateException> { TemplateExportLocks.reserve(otherTarget, alias) }
+            assertEquals(OkScriptToolkitBundle.message("templateAsset.exportBusy", file.toRealPath()), busy.message)
+        }
+        TemplateExportLocks.withResources(otherTarget, alias) { Unit }
+        assertEquals("original enum", Files.readString(file))
+    }
+
+    @Test
+    fun `read only link policy follows opaque root entries without weakening strict enum or internal link checks`() {
+        val f = fixture()
+        val actual = Files.createDirectories(f.root.resolve("project"))
+        val images = Files.createDirectories(actual.resolve("assets/images")).toRealPath()
+        val runtime = Files.createDirectories(actual.resolve("runtime"))
+        val rootAlias = symbolicLink(f.root.resolve("project-alias"), actual)
+        // Model Windows' opaque reparse classification only; traversal and real paths stay real.
+        val opaque: (java.nio.file.attribute.BasicFileAttributes) -> Boolean = { it.isSymbolicLink }
+        val source = rootAlias.resolve("runtime/crop.png")
+        val rejected = assertFailsWith<IllegalArgumentException> {
+            templatePathLinkInside(source, images, isOpaqueDirectoryLink = opaque)
+        }
+        assertEquals(OkScriptToolkitBundle.message("templateAsset.exportEnumOpaqueLink", rootAlias.parent.toRealPath().resolve(rootAlias.fileName)), rejected.message)
+        assertNull(templatePathLinkInside(source, images, followOpaqueDirectories = true, isOpaqueDirectoryLink = opaque))
+        val inside = symbolicLink(images.resolve("runtime-alias"), runtime)
+        assertEquals(inside, templatePathLinkInside(rootAlias.resolve("assets/images/runtime-alias/crop.png"), images,
+            followOpaqueDirectories = true, isOpaqueDirectoryLink = opaque), "a replaceable internal entry is rejected before following it")
+    }
+
+    @Test
     fun `split destinations sharing only the physical templates directory cannot publish concurrently`() {
         val f = fixture()
         val customAssets = Files.createDirectories(f.root.resolve("ok_tasks/assets"))
         val customOutput = Files.createDirectories(customAssets.resolve("templates"))
         Files.createDirectories(f.assets)
-        if (runCatching { Files.createSymbolicLink(f.assets.resolve("templates"), customOutput) }.isFailure) return
+        symbolicLink(f.assets.resolve("templates"), customOutput)
         val entered = CountDownLatch(1)
         val resume = CountDownLatch(1)
         val running = CompletableFuture.supplyAsync {

@@ -33,6 +33,8 @@ internal fun <T : Any> publishPositionsWithConfirmation(beforeWrite: () -> Boole
     return publish(true)
 }
 
+private class PositionPublishCancelled : RuntimeException()
+
 /** 配置与取消决定先完成，实际发布返回结果供统一发布链决定是否继续。 */
 object PositionPublishFlow {
     fun configure(project: Project, rect: Boolean = true, point: Boolean = true): PositionPublishPlan? {
@@ -88,14 +90,18 @@ object PositionPublishFlow {
     }
 
     fun publish(project: Project, rect: Boolean, point: Boolean, plan: PositionPublishPlan,
-                beforeWrite: () -> Boolean = { true }): Boolean {
+                beforeWrite: () -> Boolean = { true }, beforeOutputWrite: (List<Path>) -> Boolean = { true }): Boolean {
         fun ready() = sameRoot(project, plan.root) && beforeWrite() && sameRoot(project, plan.root)
         val selection = PositionPublisherService.Selection(rect, point)
-        val result = publishPositionsWithConfirmation(::ready,
-            { overwrite -> ConfigurablePositionPublisher.publish(project, plan.format, selection, plan.target, overwrite) },
+        val result = try { publishPositionsWithConfirmation(::ready,
+            { overwrite -> ConfigurablePositionPublisher.publish(project, plan.format, selection, plan.target, overwrite) { files ->
+                if (!sameRoot(project, plan.root) || !beforeOutputWrite(files) || !sameRoot(project, plan.root))
+                    throw PositionPublishCancelled()
+            } },
             { it.conflicts.isNotEmpty() },
             { conflict -> Messages.showYesNoDialog(project, message("position.overwrite", conflict.conflicts.joinToString("\n")),
-                message("publish.title"), Messages.getWarningIcon()) == Messages.YES }) ?: return false
+                message("publish.title"), Messages.getWarningIcon()) == Messages.YES })
+        } catch (_: PositionPublishCancelled) { return false } ?: return false
         if (result.errors.isNotEmpty()) {
             Messages.showErrorDialog(project, message("position.failed", result.errors.joinToString(", ")), message("publish.title"))
             return false
