@@ -88,4 +88,80 @@ class TemplatePublishPolicyTest {
         assertTrue(ImageIO.write(BufferedImage(3, 2, BufferedImage.TYPE_INT_RGB), "jpeg", folder.resolve("image_20x12_2_3.png").toFile()))
         assertEquals(TemplatePublishPolicy.PackedWarning.ActiveSplit(folder), TemplatePublishPolicy.packedWarning(root, "assets", WindowConfig()))
     }
+
+    @Test
+    fun `fresh validation rejects a previously accepted main Split target after configuration changes`() {
+        val root = TestTmp.create("template-publish-recheck-split").toPath()
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.SPLIT, WindowConfig()))
+        for (config in listOf(null, WindowConfig(templateFolderDeclared = true),
+            WindowConfig(templateFolder = "elsewhere", templateFolderDeclared = true))) {
+            val rejected = assertIs<TemplatePublishPolicy.Validation.SplitUnavailable>(
+                TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.SPLIT, config))
+            assertEquals(config == null, rejected.unknownConfig)
+            assertEquals(TemplatePublishPolicy.Validation.Ready,
+                TemplatePublishPolicy.validate(root, "ok_tasks/assets", TemplateExportFormat.SPLIT, config),
+                "reselecting the fixed custom target does not depend on stale main configuration")
+        }
+    }
+
+    @Test
+    fun `fresh Packed validation confirms a changed source but does not repeat the same warning`() {
+        val root = TestTmp.create("template-publish-recheck-packed").toPath()
+        val main = root.resolve("assets/templates")
+        val other = root.resolve("other-templates")
+        val mainConfig = WindowConfig()
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, mainConfig))
+        png(main.resolve("button_20x12_2_3.png"))
+        val first = assertIs<TemplatePublishPolicy.Validation.ConfirmPacked>(
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, mainConfig))
+        val confirmed = setOf(first.warning)
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, mainConfig, confirmed))
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED,
+                WindowConfig(templateFolder = "assets/../assets/templates", templateFolderDeclared = true), confirmed),
+            "an equivalent path does not repeat the accepted warning")
+
+        png(other.resolve("button_20x12_2_3.png"))
+        val changedConfig = WindowConfig(templateFolder = "other-templates", templateFolderDeclared = true)
+        val changed = assertIs<TemplatePublishPolicy.Validation.ConfirmPacked>(
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, changedConfig, confirmed))
+        assertEquals(TemplatePublishPolicy.PackedWarning.ActiveSplit(other), changed.warning)
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, changedConfig, confirmed + changed.warning))
+        val unknown = assertIs<TemplatePublishPolicy.Validation.ConfirmPacked>(
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, null, confirmed))
+        assertEquals(TemplatePublishPolicy.PackedWarning.UnknownConfig, unknown.warning)
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, null, confirmed + unknown.warning))
+
+        Files.writeString(main.resolve(".DS_Store"), "added while another dialog was open")
+        assertIs<TemplatePublishPolicy.Validation.InvalidPackedSource>(
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, mainConfig, confirmed),
+            "an accepted warning cannot bypass a newly invalid source")
+    }
+
+    @Test
+    fun `Packed confirmations retain physical source identity when a symlink is retargeted`() {
+        val root = TestTmp.create("template-publish-source-retarget").toPath()
+        val first = root.resolve("first")
+        val second = root.resolve("second")
+        png(first.resolve("button_20x12_2_3.png"))
+        png(second.resolve("button_20x12_2_3.png"))
+        val alias = runCatching { Files.createSymbolicLink(root.resolve("active"), first) }.getOrNull() ?: return
+        val config = WindowConfig(templateFolder = "active", templateFolderDeclared = true)
+        val initial = assertIs<TemplatePublishPolicy.Validation.ConfirmPacked>(
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, config))
+        val confirmed = setOf(initial.warning)
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, config, confirmed))
+        Files.delete(alias)
+        Files.createSymbolicLink(alias, second)
+        val changed = assertIs<TemplatePublishPolicy.Validation.ConfirmPacked>(
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, config, confirmed))
+        assertEquals(first.toRealPath(), assertIs<TemplatePublishPolicy.PackedWarning.ActiveSplit>(initial.warning).identity)
+        assertEquals(second.toRealPath(), assertIs<TemplatePublishPolicy.PackedWarning.ActiveSplit>(changed.warning).identity)
+    }
 }

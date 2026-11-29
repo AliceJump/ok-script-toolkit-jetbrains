@@ -12,6 +12,7 @@ import com.alicejump.okscripttoolkit.core.ResourceAuthoring
 import com.alicejump.okscripttoolkit.core.ScreenshotCapture
 import com.alicejump.okscripttoolkit.core.TemplateAssetDataService
 import com.alicejump.okscripttoolkit.core.TemplateImage
+import com.alicejump.okscripttoolkit.core.TemplatePublishPolicy
 import com.alicejump.okscripttoolkit.core.deleteAnnotationImage
 import com.alicejump.okscripttoolkit.settings.OkScriptToolkitSettings
 import com.intellij.notification.NotificationGroupManager
@@ -137,8 +138,16 @@ private object UnifiedPublishController {
     private fun publishTemplate(project: Project, template: TemplatePublishPlan, onComplete: () -> Unit) {
         val data = project.service<TemplateAssetDataService>()
         ProgressManager.getInstance().run(object : Task.Backgroundable(project, publishingMessage("publish.templateProgress"), true) {
+            private var validation: TemplatePublishPolicy.Validation = TemplatePublishPolicy.Validation.Ready
             override fun run(indicator: ProgressIndicator) {
+                indicator.text = assetMessage("templateAsset.exportProbeConfig")
+                validation = TemplatePublishFlow.validateBeforeWrite(project, template)
+                indicator.checkCanceled()
+                if (template.reuseFor(project.service<OkProjectDataService>().rootPath()) == null)
+                    validation = TemplatePublishPolicy.Validation.ProjectChanged
+                if (validation != TemplatePublishPolicy.Validation.Ready) return
                 data.saveToAssets(template.target.toString(), template.enumFile != null, template.enumFile, template.format) { done, total ->
+                    if (template.reuseFor(project.service<OkProjectDataService>().rootPath()) == null) indicator.cancel()
                     indicator.checkCanceled()
                     indicator.fraction = if (total > 0) done.toDouble() / total else 0.0
                     indicator.text = if (template.format == com.alicejump.okscripttoolkit.core.TemplateExportFormat.SPLIT)
@@ -147,6 +156,11 @@ private object UnifiedPublishController {
                 }
             }
             override fun onSuccess() {
+                if (validation != TemplatePublishPolicy.Validation.Ready) {
+                    val next = TemplatePublishFlow.resumeAfterValidation(project, template, validation) ?: return
+                    publishTemplate(project, next, onComplete)
+                    return
+                }
                 val destination = if (template.format == com.alicejump.okscripttoolkit.core.TemplateExportFormat.SPLIT)
                     template.target.resolve("templates") else template.target
                 notify(project, publishingMessage("publish.templateDone", destination), NotificationType.INFORMATION)

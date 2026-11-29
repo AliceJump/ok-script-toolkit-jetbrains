@@ -152,19 +152,48 @@ class RuntimeTemplateSourcesTest {
     }
 
     @Test
-    fun `identical authoring rows for the same image remain one matching candidate`() {
+    fun `distinct authoring rows remain ambiguous even when their image raw box and id are equal`() {
         val root = TestTmp.create("runtime-split-duplicate-origin").toPath()
         val authoring = source(root)
         val data = CocoData(mutableListOf(CocoImage(1, "original.png", 20, 12)),
             mutableListOf(CocoAnnotation(1, 1, 1, intArrayOf(2, 3, 4, 2), 8),
                 CocoAnnotation(2, 1, 1, intArrayOf(2, 3, 4, 2), 8)),
             mutableListOf(CocoCategory(1, "button")))
-        Files.writeString(authoring, CocoAnnotationData.serializeCoco(data).toPrettyString())
         val folder = root.resolve("assets/templates")
         png(folder.resolve("button_20x12_2_3.png"), 4, 2)
         val feature = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
-        assertEquals(root.resolve("ok_templates/original.png"),
-            assertNotNull(RuntimeTemplateSources.originalForSplit(feature, listOf(authoring))).imagePath)
+        for (id in listOf(2, 1)) {
+            data.annotations[1] = CocoAnnotation(id, 1, 1, intArrayOf(2, 3, 4, 2), 8)
+            Files.writeString(authoring, CocoAnnotationData.serializeCoco(data).toPrettyString())
+            assertNull(RuntimeTemplateSources.originalForSplit(feature, listOf(authoring)),
+                "a crop cannot distinguish separate source rows, including reused annotation IDs")
+        }
+    }
+
+    @Test
+    fun `different fractional boxes with the same rounded crop remain ambiguous in either order`() {
+        val root = TestTmp.create("runtime-split-rounded-row-ambiguity").toPath()
+        val authoring = source(root)
+        png(root.resolve("ok_templates/original.png"), 100, 80)
+        val originalRow = """{"id":73,"image_id":1,"category_id":1,"bbox":[10.2,20,4,5]}"""
+        val insertedRow = """{"id":11,"image_id":1,"category_id":1,"bbox":[10.1,20,4,5]}"""
+        fun writeRows(rows: String) {
+            Files.writeString(authoring, """{
+                "images":[{"id":1,"file_name":"original.png","width":100,"height":80}],
+                "categories":[{"id":1,"name":"button"}],
+                "annotations":[$rows]
+            }""")
+        }
+        val folder = root.resolve("assets/templates")
+        png(folder.resolve("button_100x80_10_20.png"), 4, 5)
+        val feature = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
+        writeRows(originalRow)
+        assertEquals(73, assertNotNull(RuntimeTemplateSources.originalForSplit(feature, listOf(authoring))).annotationId)
+        for (rows in listOf("$insertedRow,$originalRow", "$originalRow,$insertedRow")) {
+            writeRows(rows)
+            assertNull(RuntimeTemplateSources.originalForSplit(feature, listOf(authoring)),
+                "inserting another fractional box with the same crop must not select either annotation")
+        }
     }
 
     @Test
@@ -253,10 +282,13 @@ class RuntimeTemplateSourcesTest {
         val alias = runCatching {
             Files.createSymbolicLink(authoring.resolveSibling("coco_alias.json"), authoring)
         }.getOrElse { authoring.parent.resolve("../ok_templates/coco_annotations.json") }
+        val directoryAlias = runCatching {
+            Files.createSymbolicLink(root.resolve("templates_alias"), authoring.parent).resolve("coco_annotations.json")
+        }.getOrNull()
         val folder = root.resolve("assets/templates")
         png(folder.resolve("button_20x12_2_3.png"), 4, 2)
         val runtime = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
-        val original = assertNotNull(RuntimeTemplateSources.originalForSplit(runtime, listOf(authoring, alias)))
+        val original = assertNotNull(RuntimeTemplateSources.originalForSplit(runtime, listOfNotNull(authoring, alias, directoryAlias)))
         assertEquals(authoring.toRealPath(), original.sourceAnnotationFile)
         val editable = assertNotNull(RuntimeTemplateSources.originalNavigation(original.imagePath, listOf(original.imagePath),
             original.annotationId, original.sourceAnnotationFile, alias))

@@ -1,6 +1,7 @@
 package com.alicejump.okscripttoolkit.core
 
 import com.alicejump.okscripttoolkit.TestTmp
+import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import com.intellij.openapi.project.Project
 import java.awt.image.BufferedImage
 import java.lang.reflect.Proxy
@@ -141,6 +142,73 @@ class SplitTemplateExportTest {
             SplitTemplateExport.export(f.data, f.source, f.assets)
             assertFalse(Files.exists(old), "failure and cancellation must release the publication lock")
         }
+    }
+
+    @Test
+    fun `enum creation removal and editing during staging preserve all external changes`() {
+        for (fault in listOf("created", "removed", "edited")) {
+            val f = fixture()
+            val output = Files.createDirectories(f.assets.resolve("templates"))
+            val old = Files.writeString(output.resolve("old_12x10_0_0.png"), "old crop")
+            val enum = f.assets.resolve("Labels.py")
+            if (fault != "created") Files.writeString(enum, "old enum")
+            val failure = assertFailsWith<IllegalArgumentException> {
+                SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enum, writeEnum = { file, _ ->
+                    Files.writeString(file, "new generated enum")
+                    if (fault == "removed") Files.delete(enum) else Files.writeString(enum, "external $fault enum")
+                })
+            }
+            assertEquals(OkScriptToolkitBundle.message("templateAsset.splitOutputChanged"), failure.message, fault)
+            assertEquals("old crop", Files.readString(old), fault)
+            assertEquals(listOf(old), Files.list(output).use { it.toList() }, fault)
+            if (fault == "removed") assertFalse(Files.exists(enum))
+            else assertEquals("external $fault enum", Files.readString(enum))
+            assertFalse(Files.list(f.assets).use { entries -> entries.anyMatch { it.fileName.toString().startsWith(".ok-toolkit-") } })
+            SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enum,
+                writeEnum = { file, _ -> Files.writeString(file, "recovered enum") })
+            assertEquals("recovered enum", Files.readString(enum), "failed validation must release every publication resource")
+        }
+    }
+
+    @Test
+    fun `exclusive installs and restores preserve competing files and their backup sources`() {
+        val f = fixture()
+        val output = Files.createDirectories(f.assets.resolve("templates"))
+        val staged = Files.writeString(output.resolve(".staged.tmp"), "completed new crop")
+        val destination = output.resolve("new_12x10_0_0.png")
+        assertFalse(Files.exists(destination))
+        Files.writeString(destination, "external file after validation")
+        assertFailsWith<IllegalStateException> { linkSplitFileWithoutReplacing(staged, destination) }
+        assertEquals("external file after validation", Files.readString(destination))
+        assertEquals("completed new crop", Files.readString(staged))
+        val backup = Files.writeString(output.resolve(".backup.tmp"), "original crop")
+        assertFailsWith<IllegalStateException> { linkSplitFileWithoutReplacing(backup, destination) }
+        assertEquals("external file after validation", Files.readString(destination))
+        assertEquals("original crop", Files.readString(backup), "failed restoration must keep the original recoverable")
+        Files.delete(destination)
+        linkSplitFileWithoutReplacing(staged, destination)
+        assertEquals("completed new crop", Files.readString(destination))
+    }
+
+    @Test
+    fun `late enum installation failure rolls back installed crops stale removals and the original enum`() {
+        val f = fixture()
+        SplitTemplateExport.export(f.data, f.source, f.assets)
+        val output = f.assets.resolve("templates")
+        val crop = output.resolve("保存_1920x1080_按钮_12x10_2_3.png")
+        val originalCrop = Files.readAllBytes(crop)
+        val stale = Files.writeString(output.resolve("stale_12x10_0_0.png"), "stale crop")
+        val enum = Files.writeString(f.assets.resolve("Labels.py"), "original enum")
+        f.data.categories[0] = CocoCategory(1, "replacement")
+        assertFailsWith<java.io.IOException> {
+            SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enum,
+                writeEnum = { file, _ -> Files.createDirectory(file) })
+        }
+        assertContentEquals(originalCrop, Files.readAllBytes(crop))
+        assertEquals("stale crop", Files.readString(stale))
+        assertEquals("original enum", Files.readString(enum))
+        assertEquals(setOf(crop, stale), Files.list(output).use { it.toList().toSet() })
+        assertFalse(Files.list(f.assets).use { entries -> entries.anyMatch { it.fileName.toString().startsWith(".ok-toolkit-") } })
     }
 
     @Test
@@ -290,6 +358,39 @@ class SplitTemplateExportTest {
             assertEquals("recovered nested enum", Files.readString(nestedEnum), "failure must release both ancestor and descendant resources")
             TemplateExportLocks.withResources(f.assets, packedEnum) { Unit }
         }
+    }
+
+    @Test
+    fun `split destinations sharing only the physical templates directory cannot publish concurrently`() {
+        val f = fixture()
+        val customAssets = Files.createDirectories(f.root.resolve("ok_tasks/assets"))
+        val customOutput = Files.createDirectories(customAssets.resolve("templates"))
+        Files.createDirectories(f.assets)
+        if (runCatching { Files.createSymbolicLink(f.assets.resolve("templates"), customOutput) }.isFailure) return
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val running = CompletableFuture.supplyAsync {
+            runCatching {
+                SplitTemplateExport.export(f.data, f.source, f.assets, onProgress = { _, _ ->
+                    entered.countDown()
+                    check(resume.await(10, TimeUnit.SECONDS))
+                    error("injected aliased export failure")
+                })
+            }.exceptionOrNull()
+        }
+        try {
+            assertTrue(entered.await(10, TimeUnit.SECONDS))
+            assertFailsWith<IllegalStateException> { SplitTemplateExport.export(f.data, f.source, customAssets) }
+            val separateAssets = f.root.resolve("separate-assets")
+            SplitTemplateExport.export(f.data, f.source, separateAssets)
+            assertTrue(Files.isRegularFile(separateAssets.resolve("templates/保存_1920x1080_按钮_12x10_2_3.png")))
+            assertEquals(0L, Files.list(customOutput).use { it.count() })
+        } finally {
+            resume.countDown()
+            assertEquals("injected aliased export failure", running.get(10, TimeUnit.SECONDS)?.message)
+        }
+        SplitTemplateExport.export(f.data, f.source, customAssets)
+        assertTrue(Files.isRegularFile(customOutput.resolve("保存_1920x1080_按钮_12x10_2_3.png")), "all physical resources must be released on failure")
     }
 
     @Test

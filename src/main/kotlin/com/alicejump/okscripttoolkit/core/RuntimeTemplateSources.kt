@@ -116,7 +116,7 @@ object RuntimeTemplateSources {
             val images = data.path("images").associate { it.path("id").asInt() to it.path("file_name").asText() }
             val categories = data.path("categories").associate { it.path("id").asInt() to it.path("name").asText() }
             val result = mutableListOf<FeatureTemplate>()
-            for (annotation in data.path("annotations")) {
+            for ((sourceAnnotationIndex, annotation) in data.path("annotations").withIndex()) {
                 val name = categories[annotation.path("category_id").asInt()] ?: continue
                 val image = images[annotation.path("image_id").asInt()] ?: continue
                 val box = annotation.path("bbox")
@@ -137,7 +137,8 @@ object RuntimeTemplateSources {
                 }
                 val annotationId = annotation.path("id").takeIf { it.isIntegralNumber && it.canConvertToInt() }?.asInt()
                 result += FeatureTemplate(name, file.parent.resolve(image).normalize(), bbox, bbox[2], bbox[3], sourceRoot,
-                    sourceAnnotationId = annotationId, sourceAnnotationFile = sourceAnnotationFile)
+                    sourceAnnotationId = annotationId, sourceAnnotationFile = sourceAnnotationFile,
+                    sourceAnnotationIndex = sourceAnnotationIndex)
             }
             result
         }.getOrDefault(emptyList())
@@ -153,9 +154,14 @@ object RuntimeTemplateSources {
     /** A crop's output directory says nothing about the original authoring directory. */
     fun originalForSplit(feature: FeatureTemplate, authoringFiles: List<Path>): OriginalTemplate? {
         val geometry = feature.referenceGeometry ?: return null
+        val seen = mutableSetOf<Triple<Path?, Int?, Path>>()
         val candidates = authoringFiles.flatMap { file -> cocoEntries(file, file.parent, useSplitGeometry = true) }
             .filter { it.name == feature.name && Files.isRegularFile(it.imagePath) }
-            .distinctBy { Triple(it.sourceAnnotationFile, it.imagePath.toAbsolutePath().normalize(), it.bbox.toList()) }
+            .filter {
+                // A matching crop cannot identify a row; only aliases of the same source row collapse.
+                runCatching { seen.add(Triple(it.sourceAnnotationFile, it.sourceAnnotationIndex, it.imagePath.toRealPath())) }
+                    .getOrDefault(false)
+            }
         val matches = candidates.filter { candidate ->
                 candidate.bbox.contentEquals(intArrayOf(geometry.x, geometry.y, feature.width, feature.height)) &&
                     runCatching {

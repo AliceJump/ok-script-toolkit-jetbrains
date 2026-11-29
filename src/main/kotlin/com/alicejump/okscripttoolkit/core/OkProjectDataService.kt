@@ -80,6 +80,7 @@ data class FeatureTemplate(
     val referenceGeometry: SplitTemplateFormat.Geometry? = null,
     val sourceAnnotationId: Int? = null,
     val sourceAnnotationFile: Path? = null,
+    val sourceAnnotationIndex: Int? = null,
 )
 data class EffectEntry(val id: String, val description: String, val category: String)
 

@@ -21,12 +21,30 @@ import com.intellij.openapi.ui.Messages
 import java.nio.file.Files
 import java.nio.file.Path
 
-internal data class TemplatePublishPlan(val target: Path, val enumFile: String?, val format: TemplateExportFormat)
+internal data class TemplatePublishPlan(
+    val root: Path,
+    val targetName: String,
+    val enumFile: String?,
+    val format: TemplateExportFormat,
+    val confirmedPackedWarnings: Set<TemplatePublishPolicy.PackedWarning> = emptySet(),
+) {
+    val target: Path get() = root.resolve(targetName)
+    fun reuseFor(currentRoot: Path?): TemplatePublishPlan? =
+        takeIf { currentRoot != null && root.toAbsolutePath().normalize() == currentRoot.toAbsolutePath().normalize() }
+
+    fun validateBeforeWrite(currentRoot: () -> Path?, readConfig: () -> WindowConfig?): TemplatePublishPolicy.Validation {
+        if (reuseFor(currentRoot()) == null) return TemplatePublishPolicy.Validation.ProjectChanged
+        val config = readConfig()
+        if (reuseFor(currentRoot()) == null) return TemplatePublishPolicy.Validation.ProjectChanged
+        return TemplatePublishPolicy.validate(root, targetName, format, config, confirmedPackedWarnings)
+    }
+}
 
 /** 枚举设置、框架路径后备和覆盖确认共用实际发布链。 */
 internal object TemplatePublishFlow {
-    fun configure(project: Project): TemplatePublishPlan? {
+    fun configure(project: Project, previous: TemplatePublishPlan? = null): TemplatePublishPlan? {
         val root = project.service<OkProjectDataService>().rootPath() ?: return null
+        val resumed = previous?.reuseFor(root)
         val settings = OkScriptToolkitSettings.getInstance(project)
         val data = project.service<TemplateAssetDataService>()
         data.load(root.toString(), settings.okTemplatesDirectory())
@@ -38,99 +56,152 @@ internal object TemplatePublishFlow {
             Messages.showWarningDialog(project, AnnotationUiBundle.message("publish.noTemplates"), publishTitle())
             return null
         }
-        val formatIndex = ChooseDialog.show(project, message("templateAsset.exportFormatPrompt"), publishTitle(),
-            listOf(message("templateAsset.exportSplit"), message("templateAsset.exportPacked"))) ?: return null
-        val format = if (formatIndex == 0) TemplateExportFormat.SPLIT else TemplateExportFormat.PACKED
-        var enumPath = settings.labelEnumPath()
-        var config: WindowConfig? = null
+        val format = resumed?.format ?: run {
+            val formatIndex = ChooseDialog.show(project, message("templateAsset.exportFormatPrompt"), publishTitle(),
+                listOf(message("templateAsset.exportSplit"), message("templateAsset.exportPacked"))) ?: return null
+            if (formatIndex == 0) TemplateExportFormat.SPLIT else TemplateExportFormat.PACKED
+        }
+        var enumPath = if (resumed == null) settings.labelEnumPath() else
+            resumed.enumFile?.let { root.relativize(Path.of(it)).toString().replace('\\', '/') }.orEmpty()
+        val confirmed = resumed?.confirmedPackedWarnings?.toMutableSet() ?: mutableSetOf()
         if (!ProgressManager.getInstance().runProcessWithProgressSynchronously({
-            val python = ScreenshotCapture.detectPythonPath(root.toString(), project)
-            config = ScreenshotCapture(project).probeWindowConfig(root.toString(), python)
-            val discovered = config?.labelEnumRelativePath
-            if (enumPath.isBlank() && discovered != null && labelEnumPathInputError(discovered) == null) {
+            val discovered = probeConfig(project, root)?.labelEnumRelativePath
+            if (resumed == null && enumPath.isBlank() && discovered != null && labelEnumPathInputError(discovered) == null) {
                 enumPath = normalizeLabelEnumFile(discovered).orEmpty()
             }
         }, message("templateAsset.exportProbeConfig"), true, project)) return null
-        var decided = false
+        var decided = resumed != null
         val targets = listOf("assets", "ok_tasks/assets")
-        var targetName: String
         while (true) {
-            val options = SaveToAssetsFlow.options(targets,
-                SaveToAssetsFlow.choiceLine(message("templateAsset.exportEnumPathChoice"), enumPath,
-                    message("templateAsset.exportEnumPathNotSet")),
-                SaveToAssetsFlow.choiceLine(message("templateAsset.exportEnumNameChoice"), settings.rawLabelEnumName(),
-                    message("templateAsset.exportEnumNameDerived")))
-            val index = ChooseDialog.show(project, AnnotationUiBundle.message("publish.templateTarget"),
-                publishTitle(), options.labels) ?: return null
-            when (options.roleOf(index)) {
-                SaveToAssetsFlow.Choice.TARGET -> {
-                    val selected = targets[index]
-                    if (format == TemplateExportFormat.SPLIT && !TemplatePublishPolicy.acceptsSplit(root, selected, config)) {
-                        val active = TemplatePublishPolicy.splitFolder(root, selected, config)
-                        val warning = when {
-                            TemplatePublishPolicy.unknownConfig(selected, config) -> message("templateAsset.exportProbeFailed")
-                            active == null -> message("templateAsset.exportSplitDisabled")
-                            else -> message("templateAsset.exportSplitInactive", active)
+            var targetName: String
+            while (true) {
+                val options = SaveToAssetsFlow.options(targets,
+                    SaveToAssetsFlow.choiceLine(message("templateAsset.exportEnumPathChoice"), enumPath,
+                        message("templateAsset.exportEnumPathNotSet")),
+                    SaveToAssetsFlow.choiceLine(message("templateAsset.exportEnumNameChoice"), settings.rawLabelEnumName(),
+                        message("templateAsset.exportEnumNameDerived")))
+                val index = ChooseDialog.show(project, AnnotationUiBundle.message("publish.templateTarget"),
+                    publishTitle(), options.labels) ?: return null
+                when (options.roleOf(index)) {
+                    SaveToAssetsFlow.Choice.TARGET -> {
+                        val selected = targets[index]
+                        val validation = validateFresh(project, root, selected, format, confirmed) ?: return null
+                        if (validation != TemplatePublishPolicy.Validation.Ready) {
+                            showBlocked(project, validation)
+                            continue
                         }
-                        Messages.showWarningDialog(project, warning, publishTitle())
-                        continue
+                        targetName = selected
+                        break
                     }
-                    if (format == TemplateExportFormat.PACKED) {
-                        val warningText = when (val warning = TemplatePublishPolicy.packedWarning(root, selected, config)) {
-                            is TemplatePublishPolicy.PackedWarning.InvalidSplit -> {
-                                Messages.showErrorDialog(project,
-                                    message("templateAsset.exportPackedInvalid", warning.folder, warning.reason), publishTitle())
-                                continue
-                            }
-                            TemplatePublishPolicy.PackedWarning.UnknownConfig -> message("templateAsset.exportPackedUnknown")
-                            is TemplatePublishPolicy.PackedWarning.ActiveSplit -> message("templateAsset.exportPackedShadowed", warning.folder)
-                            null -> null
-                        }
-                        if (warningText != null && Messages.showYesNoDialog(project, warningText, publishTitle(),
-                                message("templateAsset.exportContinue"), message("annotation.cancel"),
-                                Messages.getWarningIcon()) != Messages.YES) return null
+                    SaveToAssetsFlow.Choice.ENUM_NAME -> {
+                        val value = Messages.showInputDialog(project, message("templateAsset.exportEnumNamePrompt"),
+                            publishTitle(), Messages.getQuestionIcon(), settings.rawLabelEnumName(), null) ?: continue
+                        settings.setLabelEnumName(value.trim())
                     }
-                    targetName = selected
-                    break
-                }
-                SaveToAssetsFlow.Choice.ENUM_NAME -> {
-                    val value = Messages.showInputDialog(project, message("templateAsset.exportEnumNamePrompt"),
-                        publishTitle(), Messages.getQuestionIcon(), settings.rawLabelEnumName(), null) ?: continue
-                    settings.setLabelEnumName(value.trim())
-                }
-                SaveToAssetsFlow.Choice.ENUM_PATH -> {
-                    val value = inputPath(project, enumPath) ?: continue
-                    if (labelEnumPathInputError(value) != null) { invalidPath(project); continue }
-                    enumPath = normalizeLabelEnumFile(value).orEmpty()
-                    settings.setLabelEnumPath(enumPath)
-                    decided = true
+                    SaveToAssetsFlow.Choice.ENUM_PATH -> {
+                        val value = inputPath(project, enumPath) ?: continue
+                        if (labelEnumPathInputError(value) != null) { invalidPath(project); continue }
+                        enumPath = normalizeLabelEnumFile(value).orEmpty()
+                        settings.setLabelEnumPath(enumPath)
+                        decided = true
+                    }
                 }
             }
+            if (SaveToAssetsFlow.needsEnumPathPrompt(enumPath.takeIf { it.isNotBlank() }, decided)) {
+                val value = inputPath(project, SaveToAssetsFlow.derivedEnumPath(targetName)) ?: return null
+                if (labelEnumPathInputError(value) != null) { invalidPath(project); return null }
+                enumPath = normalizeLabelEnumFile(value).orEmpty()
+                settings.setLabelEnumPath(enumPath)
+                decided = true
+            }
+            val enumFile = enumPath.takeIf { it.isNotBlank() }?.let { root.resolve(it).normalize() }
+            if (enumFile != null) {
+                if (!isPathInsideRoot(root.toString(), enumFile.toString())) { invalidPath(project); return null }
+                val existing = if (Files.exists(enumFile)) runCatching { Files.readString(enumFile) }.getOrDefault("") else null
+                val nextName = LabelEnumGuard.writableClassName(settings.labelEnumClassName(enumFile.toString()))
+                val impact = LabelEnumGuard.renameImpact(existing, nextName)
+                if (impact != null) {
+                    var references = emptyList<String>()
+                    if (!ProgressManager.getInstance().runProcessWithProgressSynchronously({
+                        references = scanEnumReferences(root, impact.existingClassName)
+                    }, message("labelEnum.rename.title"), true, project)) return null
+                    val answer = Messages.showYesNoDialog(project, LabelEnumGuard.renameMessage(impact, references),
+                        message("labelEnum.rename.title"), message("labelEnum.rename.overwriteAnyway"),
+                        message("annotation.cancel"), Messages.getWarningIcon())
+                    if (answer != Messages.YES) return null
+                }
+            }
+            val validation = validateFresh(project, root, targetName, format, confirmed) ?: return null
+            if (validation == TemplatePublishPolicy.Validation.Ready)
+                return TemplatePublishPlan(root, targetName, enumFile?.toString(), format, confirmed.toSet())
+            showBlocked(project, validation)
         }
-        if (SaveToAssetsFlow.needsEnumPathPrompt(enumPath.takeIf { it.isNotBlank() }, decided)) {
-            val value = inputPath(project, SaveToAssetsFlow.derivedEnumPath(targetName)) ?: return null
-            if (labelEnumPathInputError(value) != null) { invalidPath(project); return null }
-            enumPath = normalizeLabelEnumFile(value).orEmpty()
-            settings.setLabelEnumPath(enumPath)
-        }
-        val enumFile = enumPath.takeIf { it.isNotBlank() }?.let { root.resolve(it).normalize() }
-        if (enumFile != null) {
-            if (!isPathInsideRoot(root.toString(), enumFile.toString())) { invalidPath(project); return null }
-            val existing = if (Files.exists(enumFile)) runCatching { Files.readString(enumFile) }.getOrDefault("") else null
-            val nextName = LabelEnumGuard.writableClassName(settings.labelEnumClassName(enumFile.toString()))
-            val impact = LabelEnumGuard.renameImpact(existing, nextName)
-            if (impact != null) {
-                var references = emptyList<String>()
-                if (!ProgressManager.getInstance().runProcessWithProgressSynchronously({
-                    references = scanEnumReferences(root, impact.existingClassName)
-                }, message("labelEnum.rename.title"), true, project)) return null
-                val answer = Messages.showYesNoDialog(project, LabelEnumGuard.renameMessage(impact, references),
-                    message("labelEnum.rename.title"), message("labelEnum.rename.overwriteAnyway"),
-                    message("annotation.cancel"), Messages.getWarningIcon())
-                if (answer != Messages.YES) return null
+    }
+
+    /** Called on the publishing worker immediately before the first write, after all other resource dialogs. */
+    fun validateBeforeWrite(project: Project, plan: TemplatePublishPlan): TemplatePublishPolicy.Validation =
+        plan.validateBeforeWrite({ project.service<OkProjectDataService>().rootPath() }, { probeConfig(project, plan.root) })
+
+    /** Resume only template configuration; previously published position resources must not run again. */
+    fun resumeAfterValidation(project: Project, plan: TemplatePublishPlan,
+                              validation: TemplatePublishPolicy.Validation): TemplatePublishPlan? {
+        if (plan.reuseFor(project.service<OkProjectDataService>().rootPath()) == null ||
+            validation == TemplatePublishPolicy.Validation.ProjectChanged) return configure(project)
+        return when (validation) {
+            TemplatePublishPolicy.Validation.Ready -> plan
+            is TemplatePublishPolicy.Validation.ConfirmPacked -> if (confirmPacked(project, validation.warning))
+                plan.copy(confirmedPackedWarnings = plan.confirmedPackedWarnings + validation.warning) else null
+            else -> {
+                showBlocked(project, validation)
+                configure(project, plan)
             }
         }
-        return TemplatePublishPlan(root.resolve(targetName), enumFile?.toString(), format)
+    }
+
+    private fun validateFresh(project: Project, root: Path, targetName: String, format: TemplateExportFormat,
+                              confirmed: MutableSet<TemplatePublishPolicy.PackedWarning>): TemplatePublishPolicy.Validation? {
+        while (true) {
+            var validation: TemplatePublishPolicy.Validation = TemplatePublishPolicy.Validation.Ready
+            if (!ProgressManager.getInstance().runProcessWithProgressSynchronously({
+                validation = TemplatePublishPolicy.validate(root, targetName, format, probeConfig(project, root), confirmed)
+            }, message("templateAsset.exportProbeConfig"), true, project)) return null
+            val checked = validation
+            if (checked !is TemplatePublishPolicy.Validation.ConfirmPacked) return checked
+            if (!confirmPacked(project, checked.warning)) return null
+            confirmed += checked.warning
+            // A confirmation dialog can outlive a config edit, so check again without repeating accepted warnings.
+        }
+    }
+
+    private fun probeConfig(project: Project, root: Path): WindowConfig? {
+        val python = ScreenshotCapture.detectPythonPath(root.toString(), project)
+        return ScreenshotCapture(project).probeWindowConfig(root.toString(), python)
+    }
+
+    private fun confirmPacked(project: Project, warning: TemplatePublishPolicy.PackedWarning): Boolean {
+        val text = when (warning) {
+            TemplatePublishPolicy.PackedWarning.UnknownConfig -> message("templateAsset.exportPackedUnknown")
+            is TemplatePublishPolicy.PackedWarning.ActiveSplit -> message("templateAsset.exportPackedShadowed", warning.folder)
+            is TemplatePublishPolicy.PackedWarning.InvalidSplit -> return false
+        }
+        return Messages.showYesNoDialog(project, text, publishTitle(), message("templateAsset.exportContinue"),
+            message("annotation.cancel"), Messages.getWarningIcon()) == Messages.YES
+    }
+
+    private fun showBlocked(project: Project, validation: TemplatePublishPolicy.Validation) {
+        when (validation) {
+            is TemplatePublishPolicy.Validation.SplitUnavailable -> {
+                val warning = when {
+                    validation.unknownConfig -> message("templateAsset.exportProbeFailed")
+                    validation.folder == null -> message("templateAsset.exportSplitDisabled")
+                    else -> message("templateAsset.exportSplitInactive", validation.folder)
+                }
+                Messages.showWarningDialog(project, warning, publishTitle())
+            }
+            is TemplatePublishPolicy.Validation.InvalidPackedSource -> Messages.showErrorDialog(project,
+                message("templateAsset.exportPackedInvalid", validation.warning.folder, validation.warning.reason), publishTitle())
+            else -> Unit
+        }
     }
 
     private fun inputPath(project: Project, value: String): String? = Messages.showInputDialog(project,
