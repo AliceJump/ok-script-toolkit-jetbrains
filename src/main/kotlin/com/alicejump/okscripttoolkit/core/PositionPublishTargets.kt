@@ -182,6 +182,18 @@ object ConfigurablePositionPublisher {
         { project.service<PositionPublisherService>().collect(selection) },
         { project.service<OkProjectDataService>().rootPath() }, beforeWrite)
 
+    /** Interactive approval is limited to the files actually shown in overwrite dialogs. */
+    internal fun publish(
+        project: Project,
+        format: PositionPublisherService.Format,
+        selection: PositionPublisherService.Selection,
+        relativeTarget: String,
+        approvedHandwritten: Set<Path>,
+        beforeWrite: (List<Path>) -> Unit = {},
+    ): PositionPublisherService.Result = publish(format, relativeTarget, approvedHandwritten,
+        { project.service<PositionPublisherService>().collect(selection) },
+        { project.service<OkProjectDataService>().rootPath() }, beforeWrite)
+
     /** Keep the real collect-to-write boundary testable without replacing the position serializers or writers. */
     internal fun publish(
         format: PositionPublisherService.Format,
@@ -190,6 +202,29 @@ object ConfigurablePositionPublisher {
         collect: () -> PositionResource.PublishResult,
         currentRoot: () -> Path?,
         beforeWrite: (List<Path>) -> Unit = {},
+    ): PositionPublisherService.Result = publishChecked(format, relativeTarget, { overwriteHandwritten },
+        collect, currentRoot, beforeWrite)
+
+    internal fun publish(
+        format: PositionPublisherService.Format,
+        relativeTarget: String,
+        approvedHandwritten: Set<Path>,
+        collect: () -> PositionResource.PublishResult,
+        currentRoot: () -> Path?,
+        beforeWrite: (List<Path>) -> Unit = {},
+    ): PositionPublisherService.Result {
+        val approved = approvedHandwritten.map { it.toAbsolutePath().normalize() }.toSet()
+        return publishChecked(format, relativeTarget, { it.toAbsolutePath().normalize() in approved },
+            collect, currentRoot, beforeWrite)
+    }
+
+    private fun publishChecked(
+        format: PositionPublisherService.Format,
+        relativeTarget: String,
+        mayOverwrite: (Path) -> Boolean,
+        collect: () -> PositionResource.PublishResult,
+        currentRoot: () -> Path?,
+        beforeWrite: (List<Path>) -> Unit,
     ): PositionPublisherService.Result {
         val published = collect()
         if (published.errors.isNotEmpty()) return PositionPublisherService.Result(errors = published.errors)
@@ -200,11 +235,11 @@ object ConfigurablePositionPublisher {
             PositionPublisherService.Format.JSON -> {
                 val target = targetInsideRoot(root, relativeTarget)
                     ?: return PositionPublisherService.Result(errors = listOf("outside"))
-                if (jsonTargetRequiresOverwriteConfirmation(relativeTarget, Files.isRegularFile(target)) && !overwriteHandwritten) {
+                if (jsonTargetRequiresOverwriteConfirmation(relativeTarget, Files.isRegularFile(target)) && !mayOverwrite(target)) {
                     return PositionPublisherService.Result(conflicts = listOf(target))
                 }
                 beforeWrite(listOf(target))
-                if (jsonTargetRequiresOverwriteConfirmation(relativeTarget, Files.isRegularFile(target)) && !overwriteHandwritten) {
+                if (jsonTargetRequiresOverwriteConfirmation(relativeTarget, Files.isRegularFile(target)) && !mayOverwrite(target)) {
                     return PositionPublisherService.Result(conflicts = listOf(target))
                 }
                 if (!writeAnnotationText(target, PositionResource.serializeJson(published))) {
@@ -222,18 +257,18 @@ object ConfigurablePositionPublisher {
                 val map = pathInsideRoot(root, directory.resolve("PositionMap.py"))
                     ?: return PositionPublisherService.Result(errors = listOf("outside"))
                 fun handwrittenFiles() = listOf(screen, map).filter {
-                    Files.isRegularFile(it) && !runCatching {
+                    !mayOverwrite(it) && Files.isRegularFile(it) && !runCatching {
                         Files.readString(it).startsWith(PositionResource.GENERATED_MARKER)
                     }.getOrDefault(false)
                 }
                 val conflicts = handwrittenFiles()
-                if (conflicts.isNotEmpty() && !overwriteHandwritten) {
+                if (conflicts.isNotEmpty()) {
                     return PositionPublisherService.Result(conflicts = conflicts)
                 }
 
                 beforeWrite(listOf(screen, map))
                 val finalConflicts = handwrittenFiles()
-                if (finalConflicts.isNotEmpty() && !overwriteHandwritten) {
+                if (finalConflicts.isNotEmpty()) {
                     return PositionPublisherService.Result(conflicts = finalConflicts)
                 }
                 val transaction = ResourceFileTransaction.capture(listOf(screen, map))

@@ -23,14 +23,20 @@ data class PositionPublishPlan(val format: PositionPublisherService.Format, val 
     }
 }
 
-/** Both writer attempts require a fresh group check, including after the overwrite dialog. */
-internal fun <T : Any> publishPositionsWithConfirmation(beforeWrite: () -> Boolean, publish: (Boolean) -> T,
-                                                 hasConflicts: (T) -> Boolean, confirm: (T) -> Boolean): T? {
-    if (!beforeWrite()) return null
-    val result = publish(false)
-    if (!hasConflicts(result)) return result
-    if (!confirm(result) || !beforeWrite()) return null
-    return publish(true)
+/** Every attempt rechecks the group and authorizes only files shown in previous dialogs. */
+internal fun <T : Any> publishPositionsWithConfirmation(beforeWrite: () -> Boolean, publish: (Set<Path>) -> T,
+                                                 conflicts: (T) -> List<Path>, confirm: (T) -> Boolean): T? {
+    val approved = linkedSetOf<Path>()
+    while (beforeWrite()) {
+        val result = publish(approved.toSet())
+        val pending = conflicts(result)
+        if (pending.isEmpty()) return result
+        val newFiles = pending.map { it.toAbsolutePath().normalize() }.filterNot { it in approved }
+        // The target has one JSON file or two Python files. Each retry must add an approval.
+        if (newFiles.isEmpty() || !confirm(result)) return null
+        approved.addAll(newFiles)
+    }
+    return null
 }
 
 private class PositionPublishCancelled : RuntimeException()
@@ -94,11 +100,11 @@ object PositionPublishFlow {
         fun ready() = sameRoot(project, plan.root) && beforeWrite() && sameRoot(project, plan.root)
         val selection = PositionPublisherService.Selection(rect, point)
         val result = try { publishPositionsWithConfirmation(::ready,
-            { overwrite -> ConfigurablePositionPublisher.publish(project, plan.format, selection, plan.target, overwrite) { files ->
+            { approved -> ConfigurablePositionPublisher.publish(project, plan.format, selection, plan.target, approved) { files ->
                 if (!sameRoot(project, plan.root) || !beforeOutputWrite(files) || !sameRoot(project, plan.root))
                     throw PositionPublishCancelled()
             } },
-            { it.conflicts.isNotEmpty() },
+            { it.conflicts },
             { conflict -> Messages.showYesNoDialog(project, message("position.overwrite", conflict.conflicts.joinToString("\n")),
                 message("publish.title"), Messages.getWarningIcon()) == Messages.YES })
         } catch (_: PositionPublishCancelled) { return false } ?: return false

@@ -12,6 +12,7 @@ import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileEditorPolicy
 import com.intellij.openapi.fileEditor.FileEditorProvider
 import com.intellij.openapi.fileEditor.FileEditorState
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.fileTypes.FileType
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
@@ -94,7 +95,7 @@ internal fun openResourceAnnotationEditor(project: Project, kind: ResourceKind, 
         val (images, target, original) = result
         val index = target.annotationIndex
         if (index == null) {
-            FileEditorManager.getInstance(project).openFile(checkNotNull(original), true)
+            OpenFileDescriptor(project, checkNotNull(original)).navigate(true)
             NotificationGroupManager.getInstance().getNotificationGroup("okScriptToolkit")
                 .createNotification(AnnotationUiBundle.message("preview.originalViewOnly"), NotificationType.INFORMATION).notify(project)
             return@invokeLater

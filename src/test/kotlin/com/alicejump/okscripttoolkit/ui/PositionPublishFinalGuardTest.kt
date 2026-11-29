@@ -195,10 +195,10 @@ class PositionPublishFinalGuardTest {
                     selected = selected.copy(approvedPositionOutputs = outputs, approvedSplitFolders = sources)
                 }
                 lastValidation == TemplatePublishPolicy.Validation.Ready
-            }, { overwrite ->
-                ConfigurablePositionPublisher.publish(format, positionPlan.target, overwrite,
+            }, { approved ->
+                ConfigurablePositionPublisher.publish(format, positionPlan.target, approved,
                     { collections++; positions() }, { root }) { error("no write is approved in this scenario") }
-            }, { it.conflicts.isNotEmpty() }, {
+            }, { it.conflicts }, {
                 confirmations++
                 Files.delete(alias)
                 Files.createSymbolicLink(alias, second)
@@ -380,10 +380,10 @@ class PositionPublishFinalGuardTest {
             val result = publishPositionsWithConfirmation({
                 validation = selected.validateBeforeWrite({ root }, { probes++; config }, positionPlan.outputFiles())
                 validation == TemplatePublishPolicy.Validation.Ready
-            }, { overwrite ->
-                ConfigurablePositionPublisher.publish(format, positionPlan.target, overwrite,
+            }, { approved ->
+                ConfigurablePositionPublisher.publish(format, positionPlan.target, approved,
                     { collections++; positions() }, { root }) { error("the source change must stop preparation before this write") }
-            }, { it.conflicts.isNotEmpty() }, {
+            }, { it.conflicts }, {
                 confirmations++
                 config = WindowConfig(templateFolder = source, templateFolderDeclared = true)
                 true
@@ -473,8 +473,8 @@ class PositionPublishFinalGuardTest {
                 var confirmations = 0
                 try {
                     holder.reserve(selected)
-                    val result = publishPositionsWithConfirmation({ true }, { overwrite ->
-                        ConfigurablePositionPublisher.publish(format, positionPlan.target, overwrite,
+                    val result = publishPositionsWithConfirmation({ true }, { approved ->
+                        ConfigurablePositionPublisher.publish(format, positionPlan.target, approved,
                             { collections++; positions() }, { root }) { actual ->
                             requireReady(selected.validatePositionWrite({ root }, {
                                 probes++
@@ -485,7 +485,7 @@ class PositionPublishFinalGuardTest {
                                 WindowConfig()
                             }, actual) { holder.covers(selected) })
                         }
-                    }, { it.conflicts.isNotEmpty() }, { conflict ->
+                    }, { it.conflicts }, { conflict ->
                         confirmations++
                         assertEquals(listOf(created), conflict.conflicts)
                         assertTrue(conflict.written.isEmpty())

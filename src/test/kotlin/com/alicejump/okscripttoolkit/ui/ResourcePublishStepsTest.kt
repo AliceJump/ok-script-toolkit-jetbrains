@@ -77,8 +77,8 @@ class ResourcePublishStepsTest {
             publishSelectedResources(true, true, { root }, { root },
                 { _, beforeWrite ->
                     publishPositionsWithConfirmation(beforeWrite,
-                        { overwrite -> if (overwrite) effects += "write positions"; !overwrite },
-                        { it },
+                        { approved -> if (approved.isNotEmpty()) effects += "write positions"; approved.isEmpty() },
+                        { conflict -> if (conflict) listOf(root.resolve("positions.json")) else emptyList() },
                         {
                             effects += "confirm overwrite"
                             if (changeRoot) current = Path.of("project-b").toAbsolutePath() else optionsReady = false
@@ -101,7 +101,8 @@ class ResourcePublishStepsTest {
             val effects = mutableListOf<String>()
             publishSelectedResources(true, true, { template }, { positions },
                 { _, beforeWrite -> publishPositionsWithConfirmation(beforeWrite,
-                    { overwrite -> if (overwrite) effects += "write positions"; !overwrite }, { it }, {
+                    { approved -> if (approved.isNotEmpty()) effects += "write positions"; approved.isEmpty() },
+                    { conflict -> if (conflict) positions.outputFiles() else emptyList() }, {
                         effects += "confirm overwrite"
                         config = WindowConfig(templateFolder = "output", templateFolderDeclared = true)
                         true
