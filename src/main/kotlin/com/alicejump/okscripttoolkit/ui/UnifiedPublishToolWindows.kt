@@ -138,14 +138,18 @@ private object UnifiedPublishController {
         val data = project.service<TemplateAssetDataService>()
         ProgressManager.getInstance().run(object : Task.Backgroundable(project, publishingMessage("publish.templateProgress"), true) {
             override fun run(indicator: ProgressIndicator) {
-                data.saveToAssets(template.target.toString(), template.enumFile != null, template.enumFile) { done, total ->
+                data.saveToAssets(template.target.toString(), template.enumFile != null, template.enumFile, template.format) { done, total ->
                     indicator.checkCanceled()
                     indicator.fraction = if (total > 0) done.toDouble() / total else 0.0
-                    indicator.text = publishingMessage("publish.packing", done, total)
+                    indicator.text = if (template.format == com.alicejump.okscripttoolkit.core.TemplateExportFormat.SPLIT)
+                        assetMessage("templateAsset.exportSplitting", done, total)
+                    else publishingMessage("publish.packing", done, total)
                 }
             }
             override fun onSuccess() {
-                notify(project, publishingMessage("publish.templateDone", template.target), NotificationType.INFORMATION)
+                val destination = if (template.format == com.alicejump.okscripttoolkit.core.TemplateExportFormat.SPLIT)
+                    template.target.resolve("templates") else template.target
+                notify(project, publishingMessage("publish.templateDone", destination), NotificationType.INFORMATION)
                 onComplete()
             }
             override fun onThrowable(error: Throwable) {

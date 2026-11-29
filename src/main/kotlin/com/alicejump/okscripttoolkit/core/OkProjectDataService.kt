@@ -33,6 +33,8 @@ data class FeatureTemplate(
     val bbox: IntArray,
     val width: Int,
     val height: Int,
+    val sourceRoot: Path? = null,
+    val referenceGeometry: SplitTemplateFormat.Geometry? = null,
 )
 data class EffectEntry(val id: String, val description: String, val category: String)
 
@@ -90,48 +92,34 @@ class OkProjectDataService(private val project: Project) {
 
     fun findOkTemplateCocoEntry(name: String): Pair<Path, IntArray>? {
         val root = rootPath()?.toAbsolutePath()?.normalize() ?: return null
-        val templatesDir = settings().okTemplatesDirectory()
-        val key = OkTemplateCocoKey(root, templatesDir, name)
-        okTemplateCocoCache[key]?.let { cached ->
-            if (System.currentTimeMillis() - cached.resolvedAt < 30_000L) {
-                return cached.imagePath to cached.bbox
-            }
+        val directory = settings().okTemplatesDirectory()
+        val runtime = feature(name)
+        val sources = listOf(root, root.resolve("ok_tasks"))
+        if (runtime?.referenceGeometry != null) {
+            // Publishing main authoring data to ok_tasks/assets does not move the original.
+            return RuntimeTemplateSources.originalForSplit(runtime, listOf(
+                root.resolve(directory).resolve("coco_annotations.json"),
+                root.resolve("ok_tasks").resolve(Paths.get(directory).fileName).resolve("coco_annotations.json"),
+            ))
         }
-        okTemplateCocoMissCache[key]?.let { missAt ->
-            if (System.currentTimeMillis() - missAt < 30_000L) return null
-        }
-
-        val cocoFiles = listOf(
-            resolve(root, templatesDir).resolve("coco_annotations.json"),
-            root.resolve("ok_tasks").resolve(resolve(root, templatesDir).fileName.toString())
-                .resolve("coco_annotations.json"),
-        )
-        for (coco in cocoFiles) {
-            if (!coco.isRegularFile()) continue
-            val entry = runCatching {
-                val data = JSON.readTree(coco.toFile())
-                val categories = data.path("categories").associate { it.path("id").asInt() to it.path("name").asText() }
-                val images = data.path("images").associate { it.path("id").asInt() to it.path("file_name").asText() }
-                var found: Pair<Path, IntArray>? = null
-                for (ann in data.path("annotations")) {
-                    if (categories[ann.path("category_id").asInt()] != name) continue
-                    val imageFile = images[ann.path("image_id").asInt()] ?: continue
-                    val bboxNode = ann.path("bbox")
-                    if (!bboxNode.isArray || bboxNode.size() < 4) continue
-                    val bbox = IntArray(4) { bboxNode[it].asDouble().toInt() }
-                    if (bbox[2] <= 0 || bbox[3] <= 0) continue
-                    found = coco.parent.resolve(imageFile).normalize() to bbox
-                    break
+        for (sourceRoot in sources) {
+            val templatesDir = if (sourceRoot == root) directory else Paths.get(directory).fileName.toString()
+            val key = OkTemplateCocoKey(sourceRoot, templatesDir, name)
+            okTemplateCocoCache[key]?.let { cached ->
+                if (System.currentTimeMillis() - cached.resolvedAt < 30_000L && Files.isRegularFile(cached.imagePath)) {
+                    return cached.imagePath to cached.bbox
                 }
-                found
-            }.getOrNull()
+            }
+            val miss = okTemplateCocoMissCache[key]
+            if (miss != null && System.currentTimeMillis() - miss < 30_000L) continue
+            val entry = RuntimeTemplateSources.original(name, sourceRoot, templatesDir)
             if (entry != null) {
                 okTemplateCocoCache[key] = OkTemplateCocoResult(entry.first, entry.second, System.currentTimeMillis())
                 okTemplateCocoMissCache.remove(key)
                 return entry
             }
+            okTemplateCocoMissCache[key] = System.currentTimeMillis()
         }
-        okTemplateCocoMissCache[key] = System.currentTimeMillis()
         return null
     }
     fun effectIds(): List<String> = current().effects.keys.sorted()
@@ -200,6 +188,18 @@ class OkProjectDataService(private val project: Project) {
     fun cocoFeatureRelPaths(): List<String> =
         CocoFeaturePath.relPaths(cocoFeaturePlan(), rootPath()?.toString().orEmpty())
 
+    private fun runtimeTemplateSources(root: Path): List<RuntimeTemplateSources.Source> {
+        val files = cocoFeatureFiles()
+        val config = probedWindow?.takeIf { it.first == root.toString() }?.second
+        return RuntimeTemplateSources.resolve(root, files, config?.templateFolder, config?.templateFolderDeclared == true,
+            cocoFeaturePlan().preferred)
+    }
+
+    fun splitTemplateFolders(): List<Path> {
+        val root = rootPath() ?: return emptyList()
+        return runtimeTemplateSources(root).mapNotNull { it.splitFolder }
+    }
+
     /**
      * 按需在后台探测 `config.py` 的 `template_matching.coco_feature_json`。
      *
@@ -257,6 +257,8 @@ class OkProjectDataService(private val project: Project) {
     }
 
     fun invalidate() {
+        okTemplateCocoCache.clear()
+        okTemplateCocoMissCache.clear()
         snapshot = snapshot.copy(stamp = -1L)
     }
 
@@ -282,8 +284,14 @@ class OkProjectDataService(private val project: Project) {
         collectFiles(root.resolve(settings.langDirectory()), files) { it.toString().endsWith(".json", true) }
         collectFiles(root.resolve(settings.poDirectory()), files) { it.toString().endsWith(".po", true) }
         // 运行时模板库路径可配（项目约定 → config.py → 两个惯例位置），不能写死。
-        for (coco in cocoFeatureFiles() + resolve(root, settings.effectsFile())) {
+        for (coco in runtimeTemplateSources(root).flatMap { it.cocoFiles } + resolve(root, settings.effectsFile())) {
             if (coco.isRegularFile()) files.add(coco)
+        }
+        for (folder in splitTemplateFolders()) {
+            if (Files.isDirectory(folder)) {
+                files.add(folder) // Add/remove events change the directory stamp too.
+                Files.list(folder).use { entries -> entries.filter { Files.isRegularFile(it) }.forEach(files::add) }
+            }
         }
         return files
     }
@@ -362,34 +370,8 @@ class OkProjectDataService(private val project: Project) {
         return result
     }
 
-    private fun loadFeatures(root: Path): Map<String, FeatureTemplate> {
-        val result = linkedMapOf<String, FeatureTemplate>()
-        // 运行时模板库路径可配，不能写死（见 [cocoFeaturePlan]）。
-        for (coco in cocoFeatureFiles()) {
-            if (!coco.isRegularFile()) continue
-            runCatching {
-                val data = JSON.readTree(coco.toFile())
-                val images = data.path("images").associate { it.path("id").asInt() to it.path("file_name").asText() }
-                val categories = data.path("categories").associate { it.path("id").asInt() to it.path("name").asText() }
-                data.path("annotations").forEach { ann ->
-                    val name = categories[ann.path("category_id").asInt()] ?: return@forEach
-                    val image = images[ann.path("image_id").asInt()] ?: return@forEach
-                    val bboxNode = ann.path("bbox")
-                    if (!bboxNode.isArray || bboxNode.size() < 4) return@forEach
-                    val bbox = IntArray(4) { bboxNode[it].asDouble().toInt() }
-                    if (bbox[2] <= 0 || bbox[3] <= 0) return@forEach
-                    result[name] = FeatureTemplate(
-                        name,
-                        coco.parent.resolve(image).normalize(),
-                        bbox,
-                        bbox[2],
-                        bbox[3],
-                    )
-                }
-            }
-        }
-        return result
-    }
+    private fun loadFeatures(root: Path): Map<String, FeatureTemplate> =
+        RuntimeTemplateSources.load(runtimeTemplateSources(root))
 
     private fun loadEffects(file: Path): Map<String, EffectEntry> {
         if (!file.isRegularFile()) return emptyMap()

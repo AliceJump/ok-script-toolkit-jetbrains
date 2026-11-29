@@ -43,6 +43,11 @@ internal object ResourceAuthoring {
 
     fun find(project: Project, kind: ResourceKind, name: String): AuthoringResource? {
         if (kind != ResourceKind.TEMPLATE) return positions(project).singleOrNull { it.kind == kind && it.name == name }
+        val runtime = project.service<OkProjectDataService>()
+        if (runtime.feature(name)?.referenceGeometry != null) {
+            val (image, bbox) = runtime.findOkTemplateCocoEntry(name) ?: return null
+            return AuthoringResource(name, kind, image, bbox)
+        }
         val data = templates(project) ?: return null
         val names = data.data.categories.associate { it.id to it.name }
         val annotation = data.data.annotations.singleOrNull { names[it.categoryId] == name } ?: return null

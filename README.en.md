@@ -200,3 +200,13 @@ Development conventions live in `agents/skills/`:
 [Main repository](https://github.com/AliceJump/ok-script-toolkit) · [Development guide](https://github.com/AliceJump/ok-script-toolkit/blob/main/DEVELOPMENT.en.md) · [Release process](https://github.com/AliceJump/ok-script-toolkit/blob/main/RELEASING.en.md)
 
 </div>
+
+### Split template export
+
+Publishing Template resources offers **Split (recommended)** and the existing **Packed COCO (legacy)** format. Split writes one PNG per feature to the selected target’s `templates/` directory, for example `assets/templates/confirm_1920x1080_100_200.png`. The filename preserves the feature name, original image dimensions and top-left coordinates; the PNG supplies the crop dimensions. This matches ok-script’s `generate_templates` / `read_feature_crops` format and does not create JSON sidecars.
+
+Original images and working annotations stay in `ok_templates/`. The source button resolves the original through its authoring COCO data and never treats a crop as its original. A unique original opens with its current annotations. If multiple sources use the same name, reference dimensions and geometry disambiguate them; an ambiguous or missing original is not opened for editing. An original owned by another project opens in the IDE image viewer; open its owning project to edit annotations. Previews, completion and hover support `assets/templates`, `ok_tasks/assets/templates` and `template_matching.template_folder` in `config.py`; explicitly setting it to `None` disables the main project’s Split source.
+
+Publishing reads the runtime configuration first. If the main Split source is disabled or points elsewhere, the dialog explains the mismatch and returns to target selection, where `ok_tasks/assets` remains available. It does not rewrite configuration or publish to arbitrary configured paths. When choosing Packed COCO, existing valid templates in that source’s active Split directory trigger a continue/cancel warning that same-name Split templates take priority. Existing Split files are retained.
+
+Export validates names, geometry and duplicates before publishing. Failure or cancellation preserves the previous output; successful exports remove stale Split PNGs while preserving other subdirectories. Unknown files block export. Keep enum files outside `templates/`. Existing packed COCO images and annotations are retained.

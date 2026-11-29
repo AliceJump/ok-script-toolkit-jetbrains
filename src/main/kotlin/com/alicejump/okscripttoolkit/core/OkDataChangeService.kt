@@ -95,6 +95,10 @@ class OkDataChangeService(private val project: Project) : Disposable {
         if (rel == exact(settings.characterMasterFile())) return true
         if (rel == exact(settings.characterLocaleFile())) return true
         if (rel in dataService.cocoFeatureRelPaths()) return true
+        val changed = java.nio.file.Paths.get(normalized)
+        if (dataService.splitTemplateFolders().any { directory ->
+                samePath(changed, directory) || changed.parent?.let { samePath(it, directory) } == true
+            }) return true
 
         val templateDir = exact(settings.okTemplatesDirectory())
         if (rel in setOf(

@@ -1,0 +1,207 @@
+package com.alicejump.okscripttoolkit.core
+
+import com.alicejump.okscripttoolkit.TestTmp
+import com.intellij.openapi.project.Project
+import java.awt.image.BufferedImage
+import java.lang.reflect.Proxy
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.imageio.ImageIO
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class SplitTemplateExportTest {
+    private data class Fixture(val root: Path, val source: Path, val assets: Path, val data: CocoData, val image: BufferedImage)
+
+    private fun fixture(): Fixture {
+        val root = TestTmp.create("split-export").toPath()
+        val source = Files.createDirectories(root.resolve("ok_templates"))
+        val image = BufferedImage(12, 10, BufferedImage.TYPE_INT_ARGB)
+        for (y in 0 until 10) for (x in 0 until 12) image.setRGB(x, y, (80 shl 24) or (x * 17 shl 16) or (y * 21 shl 8) or 73)
+        ImageIO.write(image, "png", source.resolve("source.png").toFile())
+        val data = CocoData(mutableListOf(CocoImage(1, "source.png", 100, 100)),
+            mutableListOf(CocoAnnotation(1, 1, 1, intArrayOf(2, 3, 4, 2), 8)),
+            mutableListOf(CocoCategory(1, "保存_1920x1080_按钮")))
+        Files.writeString(source.resolve("coco_annotations.json"), CocoAnnotationData.serializeCoco(data).toPrettyString())
+        return Fixture(root, source, root.resolve("assets"), data, image)
+    }
+
+    @Test
+    fun `split produces original-name crops with actual dimensions and keeps authoring and packed assets`() {
+        val f = fixture()
+        val sourceBytes = Files.readAllBytes(f.source.resolve("coco_annotations.json"))
+        Files.createDirectories(f.assets.resolve("images"))
+        Files.writeString(f.assets.resolve("coco_annotations.json"), "old packed source")
+        Files.writeString(f.assets.resolve("images/1.png"), "old atlas")
+        SplitTemplateExport.export(f.data, f.source, f.assets)
+        val png = f.assets.resolve("templates/保存_1920x1080_按钮_12x10_2_3.png")
+        assertTrue(Files.isRegularFile(png))
+        val crop = ImageIO.read(png.toFile())
+        assertEquals(4 to 2, crop.width to crop.height)
+        for (y in 0 until 2) for (x in 0 until 4) assertEquals(f.image.getRGB(x + 2, y + 3) and 0xffffff, crop.getRGB(x, y) and 0xffffff)
+        assertContentEquals(sourceBytes, Files.readAllBytes(f.source.resolve("coco_annotations.json")))
+        assertEquals("old packed source", Files.readString(f.assets.resolve("coco_annotations.json")))
+        assertEquals("old atlas", Files.readString(f.assets.resolve("images/1.png")))
+        assertEquals(1L, Files.list(f.assets.resolve("templates")).use { it.count() })
+    }
+
+    @Test
+    fun `decimal coordinates use Python ties-to-even at both endpoints`() {
+        val f = fixture()
+        f.data.annotations[0] = CocoAnnotation(1, 1, 1, intArrayOf(3, 4, 3, 3), 9)
+        val source = """{"annotations":[{"id":1,"image_id":1,"category_id":1,"bbox":[2.5,3.5,2.5,2.5]}]}"""
+        SplitTemplateExport.export(f.data, f.source, f.assets, source)
+        val crop = ImageIO.read(f.assets.resolve("templates/保存_1920x1080_按钮_12x10_2_4.png").toFile())
+        assertEquals(3 to 2, crop.width to crop.height)
+    }
+
+    @Test
+    fun `box features are white and identical repeated annotations are deduplicated`() {
+        val f = fixture()
+        f.data.categories[0] = CocoCategory(1, "box_area")
+        f.data.annotations += f.data.annotations.first().copy(id = 2)
+        SplitTemplateExport.export(f.data, f.source, f.assets)
+        val files = Files.list(f.assets.resolve("templates")).use { it.toList() }
+        assertEquals(1, files.size)
+        val crop = ImageIO.read(files.single().toFile())
+        for (y in 0 until crop.height) for (x in 0 until crop.width) assertEquals(0xffffff, crop.getRGB(x, y) and 0xffffff)
+    }
+
+    @Test
+    fun `invalid names geometry duplicates and casefold collisions leave old output untouched`() {
+        for (fault in listOf("name", "geometry", "duplicate", "casefold")) {
+            val f = fixture()
+            val output = Files.createDirectories(f.assets.resolve("templates"))
+            val old = output.resolve("old_12x10_0_0.png")
+            Files.writeString(old, "old contents")
+            when (fault) {
+                "name" -> f.data.categories[0] = CocoCategory(1, "CON.label")
+                "geometry" -> f.data.annotations[0] = f.data.annotations[0].copy(bbox = intArrayOf(11, 1, 5, 1))
+                "duplicate" -> f.data.annotations += f.data.annotations.first().copy(id = 2, bbox = intArrayOf(1, 1, 2, 2))
+                "casefold" -> {
+                    f.data.categories[0] = CocoCategory(1, "ß")
+                    f.data.categories += CocoCategory(2, "ss")
+                    f.data.annotations += f.data.annotations.first().copy(id = 2, categoryId = 2)
+                }
+            }
+            assertFailsWith<IllegalArgumentException>(fault) { SplitTemplateExport.export(f.data, f.source, f.assets) }
+            assertEquals("old contents", Files.readString(old), fault)
+            assertEquals(1L, Files.list(output).use { it.count() }, fault)
+        }
+    }
+
+    @Test
+    fun `unknown files are refused while subdirectories survive a successful replacement`() {
+        val f = fixture()
+        val output = Files.createDirectories(f.assets.resolve("templates"))
+        Files.createDirectories(output.resolve("notes"))
+        Files.writeString(output.resolve("notes/keep.txt"), "keep")
+        Files.writeString(output.resolve("old_12x10_0_0.png"), "old")
+        val unknown = Files.writeString(output.resolve("README.txt"), "do not delete")
+        assertFailsWith<IllegalArgumentException> { SplitTemplateExport.export(f.data, f.source, f.assets) }
+        assertEquals("do not delete", Files.readString(unknown))
+        Files.delete(unknown)
+        SplitTemplateExport.export(f.data, f.source, f.assets)
+        assertEquals("keep", Files.readString(output.resolve("notes/keep.txt")))
+        assertFalse(Files.exists(output.resolve("old_12x10_0_0.png")))
+    }
+
+    @Test
+    fun `cancellation and enum commit failure preserve published templates`() {
+        for (fault in listOf("cancel", "enum")) {
+            val f = fixture()
+            val output = Files.createDirectories(f.assets.resolve("templates"))
+            val old = Files.writeString(output.resolve("old_12x10_0_0.png"), "old")
+            val enum = f.assets.resolve("LabelEnum.py")
+            if (fault == "cancel") Files.writeString(enum, "old enum")
+            assertFailsWith<RuntimeException> {
+                SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enum,
+                    writeEnum = { file, labels -> Files.writeString(file, labels.joinToString("\n")) },
+                    onProgress = { done, total ->
+                        if (done == total) {
+                            if (fault == "cancel") error("cancelled")
+                            Files.createDirectory(enum)
+                        }
+                    })
+            }
+            assertEquals("old", Files.readString(old))
+            assertEquals(listOf(old), Files.list(output).use { it.toList() })
+            if (fault == "enum") assertTrue(Files.isDirectory(enum))
+            else assertEquals("old enum", Files.readString(enum))
+            SplitTemplateExport.export(f.data, f.source, f.assets)
+            assertFalse(Files.exists(old), "failure and cancellation must release the publication lock")
+        }
+    }
+
+    @Test
+    fun `concurrent Split and Packed exports to the same destination are rejected before changes`() {
+        val f = fixture()
+        val output = Files.createDirectories(f.assets.resolve("templates"))
+        val old = Files.writeString(output.resolve("old_12x10_0_0.png"), "old")
+        val packed = Files.writeString(f.assets.resolve("coco_annotations.json"), "old packed")
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val first = AtomicBoolean(true)
+        val running = CompletableFuture.runAsync {
+            SplitTemplateExport.export(f.data, f.source, f.assets, onProgress = { _, _ ->
+                if (first.compareAndSet(true, false)) {
+                    entered.countDown()
+                    check(resume.await(10, TimeUnit.SECONDS))
+                }
+            })
+        }
+        try {
+            assertTrue(entered.await(10, TimeUnit.SECONDS))
+            assertFailsWith<IllegalStateException> {
+                SplitTemplateExport.export(f.data, f.source, f.assets.resolve("../assets"))
+            }
+            val project = Proxy.newProxyInstance(Project::class.java.classLoader, arrayOf(Project::class.java)) { _, _, _ -> null } as Project
+            val service = TemplateAssetDataService(project).also { it.load(f.root.toString(), "ok_templates") }
+            assertFailsWith<IllegalStateException> {
+                service.saveToAssets(f.assets.toString(), false, null) { _, _ -> }
+            }
+            assertEquals("old", Files.readString(old))
+            assertEquals("old packed", Files.readString(packed))
+        } finally {
+            resume.countDown()
+            running.get(10, TimeUnit.SECONDS)
+        }
+        SplitTemplateExport.export(f.data, f.source, f.assets)
+        assertFalse(Files.exists(old))
+        assertEquals("old packed", Files.readString(packed))
+    }
+
+    @Test
+    fun `enum cannot go inside templates or source authoring and overlapping output is refused`() {
+        val f = fixture()
+        for (file in listOf(f.assets.resolve("templates/LabelEnum.py"), f.source.resolve("LabelEnum.py"))) {
+            assertFailsWith<IllegalArgumentException> {
+                SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = file, writeEnum = { _, _ -> })
+            }
+        }
+        assertFailsWith<IllegalArgumentException> { SplitTemplateExport.export(f.data, f.source, f.source) }
+    }
+
+    @Test
+    fun `filename parser preserves names and casefold matches Python exceptional cases`() {
+        val geometry = assertNotNull(SplitTemplateFormat.parse("space 名_1920x1080_1_2_12x10_2_3.png"))
+        assertEquals("space 名_1920x1080_1_2", geometry.name)
+        for (separator in listOf('\u0085', '\u2028', '\u2029')) {
+            assertEquals("a${separator}b", assertNotNull(SplitTemplateFormat.parse("a${separator}b_12x10_1_1.png")).name)
+        }
+        for (name in listOf("a/b_12x10_1_1.png", "CON.foo_12x10_1_1.png", "x_0x10_0_0.png", "x_12x10_12_0.png")) {
+            assertNull(SplitTemplateFormat.parse(name))
+        }
+        assertEquals("ssσσıiᎠᎠ", SplitTemplateFormat.caseFold("ẞςΣıIᎠꭰ"))
+    }
+}

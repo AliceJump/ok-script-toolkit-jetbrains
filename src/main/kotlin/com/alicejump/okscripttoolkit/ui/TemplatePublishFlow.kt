@@ -7,6 +7,9 @@ import com.alicejump.okscripttoolkit.core.OkProjectDataService
 import com.alicejump.okscripttoolkit.core.SaveToAssetsFlow
 import com.alicejump.okscripttoolkit.core.ScreenshotCapture
 import com.alicejump.okscripttoolkit.core.TemplateAssetDataService
+import com.alicejump.okscripttoolkit.core.TemplateExportFormat
+import com.alicejump.okscripttoolkit.core.TemplatePublishPolicy
+import com.alicejump.okscripttoolkit.core.WindowConfig
 import com.alicejump.okscripttoolkit.core.isPathInsideRoot
 import com.alicejump.okscripttoolkit.core.labelEnumPathInputError
 import com.alicejump.okscripttoolkit.core.normalizeLabelEnumFile
@@ -18,7 +21,7 @@ import com.intellij.openapi.ui.Messages
 import java.nio.file.Files
 import java.nio.file.Path
 
-internal data class TemplatePublishPlan(val target: Path, val enumFile: String?)
+internal data class TemplatePublishPlan(val target: Path, val enumFile: String?, val format: TemplateExportFormat)
 
 /** 枚举设置、框架路径后备和覆盖确认共用实际发布链。 */
 internal object TemplatePublishFlow {
@@ -35,16 +38,19 @@ internal object TemplatePublishFlow {
             Messages.showWarningDialog(project, AnnotationUiBundle.message("publish.noTemplates"), publishTitle())
             return null
         }
+        val formatIndex = ChooseDialog.show(project, message("templateAsset.exportFormatPrompt"), publishTitle(),
+            listOf(message("templateAsset.exportSplit"), message("templateAsset.exportPacked"))) ?: return null
+        val format = if (formatIndex == 0) TemplateExportFormat.SPLIT else TemplateExportFormat.PACKED
         var enumPath = settings.labelEnumPath()
-        if (enumPath.isBlank()) {
-            if (!ProgressManager.getInstance().runProcessWithProgressSynchronously({
-                val python = ScreenshotCapture.detectPythonPath(root.toString(), project)
-                val discovered = ScreenshotCapture(project).probeWindowConfig(root.toString(), python)?.labelEnumRelativePath
-                if (discovered != null && labelEnumPathInputError(discovered) == null) {
-                    enumPath = normalizeLabelEnumFile(discovered).orEmpty()
-                }
-            }, AnnotationUiBundle.message("publish.probeEnum"), true, project)) return null
-        }
+        var config: WindowConfig? = null
+        if (!ProgressManager.getInstance().runProcessWithProgressSynchronously({
+            val python = ScreenshotCapture.detectPythonPath(root.toString(), project)
+            config = ScreenshotCapture(project).probeWindowConfig(root.toString(), python)
+            val discovered = config?.labelEnumRelativePath
+            if (enumPath.isBlank() && discovered != null && labelEnumPathInputError(discovered) == null) {
+                enumPath = normalizeLabelEnumFile(discovered).orEmpty()
+            }
+        }, message("templateAsset.exportProbeConfig"), true, project)) return null
         var decided = false
         val targets = listOf("assets", "ok_tasks/assets")
         var targetName: String
@@ -57,7 +63,18 @@ internal object TemplatePublishFlow {
             val index = ChooseDialog.show(project, AnnotationUiBundle.message("publish.templateTarget"),
                 publishTitle(), options.labels) ?: return null
             when (options.roleOf(index)) {
-                SaveToAssetsFlow.Choice.TARGET -> { targetName = targets[index]; break }
+                SaveToAssetsFlow.Choice.TARGET -> {
+                    val selected = targets[index]
+                    if (format == TemplateExportFormat.SPLIT && !TemplatePublishPolicy.acceptsSplit(root, selected, config)) {
+                        val active = TemplatePublishPolicy.splitFolder(root, selected, config)
+                        val warning = if (active == null) message("templateAsset.exportSplitDisabled")
+                            else message("templateAsset.exportSplitInactive", active)
+                        Messages.showWarningDialog(project, warning, publishTitle())
+                        continue
+                    }
+                    targetName = selected
+                    break
+                }
                 SaveToAssetsFlow.Choice.ENUM_NAME -> {
                     val value = Messages.showInputDialog(project, message("templateAsset.exportEnumNamePrompt"),
                         publishTitle(), Messages.getQuestionIcon(), settings.rawLabelEnumName(), null) ?: continue
@@ -71,6 +88,13 @@ internal object TemplatePublishFlow {
                     decided = true
                 }
             }
+        }
+        if (format == TemplateExportFormat.PACKED) {
+            val active = TemplatePublishPolicy.packedShadowFolder(root, targetName, config)
+            if (active != null && Messages.showYesNoDialog(project,
+                    message("templateAsset.exportPackedShadowed", active), publishTitle(),
+                    message("templateAsset.exportContinue"), message("annotation.cancel"),
+                    Messages.getWarningIcon()) != Messages.YES) return null
         }
         if (SaveToAssetsFlow.needsEnumPathPrompt(enumPath.takeIf { it.isNotBlank() }, decided)) {
             val value = inputPath(project, SaveToAssetsFlow.derivedEnumPath(targetName)) ?: return null
@@ -95,7 +119,7 @@ internal object TemplatePublishFlow {
                 if (answer != Messages.YES) return null
             }
         }
-        return TemplatePublishPlan(root.resolve(targetName), enumFile?.toString())
+        return TemplatePublishPlan(root.resolve(targetName), enumFile?.toString(), format)
     }
 
     private fun inputPath(project: Project, value: String): String? = Messages.showInputDialog(project,
@@ -103,7 +127,7 @@ internal object TemplatePublishFlow {
     private fun invalidPath(project: Project) = Messages.showWarningDialog(project,
         message("templateAsset.exportEnumPathInvalid"), publishTitle())
     private fun publishTitle() = AnnotationUiBundle.message("publish.title")
-    private fun message(key: String) = OkScriptToolkitBundle.message(key)
+    private fun message(key: String, vararg args: Any) = OkScriptToolkitBundle.message(key, *args)
 }
 
 /** 扫描项目源码，避免把依赖与 IDE 文件当作项目引用。 */

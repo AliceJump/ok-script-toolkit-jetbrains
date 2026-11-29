@@ -3,6 +3,7 @@ package com.alicejump.okscripttoolkit.ui
 import com.alicejump.okscripttoolkit.AnnotationUiBundle
 import com.alicejump.okscripttoolkit.core.ResourceAuthoring
 import com.alicejump.okscripttoolkit.core.ResourceKind
+import com.alicejump.okscripttoolkit.core.RuntimeTemplateSources
 import com.alicejump.okscripttoolkit.core.TemplateImage
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
@@ -16,6 +17,7 @@ import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.testFramework.LightVirtualFile
 import java.beans.PropertyChangeListener
 import java.util.concurrent.CompletableFuture
@@ -73,8 +75,9 @@ internal fun openResourceAnnotationEditor(project: Project, kind: ResourceKind, 
     CompletableFuture.supplyAsync {
         val resource = ResourceAuthoring.find(project, kind, name) ?: return@supplyAsync null
         val images = ResourceAuthoring.templates(project)?.listImages().orEmpty()
-        val index = images.indexOfFirst { it.file.toPath().toAbsolutePath().normalize() == resource.imagePath.toAbsolutePath().normalize() }
-        if (index < 0) null else images to index
+        val target = RuntimeTemplateSources.originalNavigation(resource.imagePath, images.map { it.file.toPath() })
+            ?: return@supplyAsync null
+        images to target
     }.whenComplete { result, error -> SwingUtilities.invokeLater {
         if (project.isDisposed) return@invokeLater
         if (error != null || result == null) {
@@ -82,7 +85,20 @@ internal fun openResourceAnnotationEditor(project: Project, kind: ResourceKind, 
                 .createNotification(AnnotationUiBundle.message("preview.resourceMissing", name), NotificationType.WARNING).notify(project)
             return@invokeLater
         }
-        val (images, index) = result
+        val (images, target) = result
+        val index = target.annotationIndex
+        if (index == null) {
+            val original = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target.image)
+            if (original == null) {
+                NotificationGroupManager.getInstance().getNotificationGroup("okScriptToolkit")
+                    .createNotification(AnnotationUiBundle.message("preview.resourceMissing", name), NotificationType.WARNING).notify(project)
+                return@invokeLater
+            }
+            FileEditorManager.getInstance(project).openFile(original, true)
+            NotificationGroupManager.getInstance().getNotificationGroup("okScriptToolkit")
+                .createNotification(AnnotationUiBundle.message("preview.originalViewOnly"), NotificationType.INFORMATION).notify(project)
+            return@invokeLater
+        }
         openUnifiedAnnotationEditor(project, images, index)
         val manager = FileEditorManager.getInstance(project)
         manager.openFiles.filterIsInstance<AnnotationEditorFile>().firstOrNull()?.let { file ->

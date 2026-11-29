@@ -133,3 +133,13 @@ gradlew.bat buildPlugin
 [主仓库](https://github.com/AliceJump/ok-script-toolkit) · [开发指南](https://github.com/AliceJump/ok-script-toolkit/blob/main/DEVELOPMENT.md) · [发布流程](https://github.com/AliceJump/ok-script-toolkit/blob/main/RELEASING.md)
 
 </div>
+
+### 拆分模板导出
+
+发布 Template 时可以选择“拆分（推荐）”或保留的“合并 COCO（旧格式）”。拆分格式在所选目标的 `templates/` 中生成每个特征一张 PNG，例如 `assets/templates/confirm_1920x1080_100_200.png`。文件名保留原特征名、原图尺寸和左上角坐标，裁切尺寸由 PNG 提供，与 ok-script 的 `generate_templates` / `read_feature_crops` 对齐，不生成独立 JSON 标注文件。
+
+原图和工作标注仍保留在 `ok_templates/`；原图按钮继续通过源 COCO 查找，不把裁切图当作原图。原图唯一时打开当前标注，多个源出现同名特征时按原图尺寸和标注框定位，无法唯一确定时提示缺少可编辑来源。若确定的原图属于其他项目，使用 IDE 图片查看器打开；要修改标注请打开其所属项目。模板预览、补全和悬停支持默认的 `assets/templates`、自定义脚本的 `ok_tasks/assets/templates` 及 `config.py` 中的 `template_matching.template_folder`；显式设为 `None` 时停用主项目拆分源。
+
+发布前会读取运行时配置。主项目拆分源被停用或指向其他目录时，发布界面会提示并要求重新选择目标，可改选 `ok_tasks/assets`；插件不会改写配置或向任意配置路径写入。选择合并 COCO 时，如果该来源的实际拆分目录中已有有效模板，会提醒同名拆分模板优先，并让用户选择继续发布或取消；现有拆分文件会保留。
+
+导出前校验名称、坐标和重复特征；失败或取消会保留此前输出，成功时清理过期拆分 PNG，其他子目录保持不变。未知文件会阻止导出。枚举文件放在 `templates/` 之外。原 COCO 合图和标注不会因选择拆分而删除。

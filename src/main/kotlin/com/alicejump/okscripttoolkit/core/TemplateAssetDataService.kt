@@ -58,6 +58,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
     }
 
     /**
+     * Split 导出交由 [SplitTemplateExport]；API 默认保留旧打包格式以兼容现有调用。
      * saveToAssets 打包导出（对齐 VSCode 版与 ok-script FeatureSet.compress_coco 语义）：
      * 只处理有标注图片 -> 按原始尺寸分组 -> 组内 bbox 互不重叠的原图共享同一页
      * 画布（原坐标粘贴）-> 每页输出 images/<n>.png -> 重写 target/coco_annotations.json
@@ -68,6 +69,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         targetFolder: String,
         generateEnum: Boolean,
         enumPath: String?,
+        format: TemplateExportFormat = TemplateExportFormat.PACKED,
         onProgress: (Int, Int) -> Unit,
     ) {
         check(readErrors.isEmpty()) { OkScriptToolkitBundle.message("templateAsset.sourceInvalid") }
@@ -89,6 +91,26 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             }
         }
 
+        if (format == TemplateExportFormat.SPLIT) {
+            require(isPathInsideRoot(projectDir, Paths.get(targetFolder, "templates").toString())) {
+                OkScriptToolkitBundle.message("templateAsset.splitSourceOverlap")
+            }
+            SplitTemplateExport.export(
+                cocoData, checkNotNull(templateFolder), Paths.get(targetFolder), revision,
+                enumFile?.let(Paths::get),
+                { staged, labels -> generateLabelEnum(staged.toString(), labels, enumFile!!) },
+                onProgress,
+            )
+            AnnotationDataChanges.notify(Paths.get(targetFolder, "templates"))
+            return
+        }
+
+        TemplateExportLocks.withTarget(Paths.get(targetFolder)) {
+            savePackedToAssets(targetFolder, enumFile, onProgress)
+        }
+    }
+
+    private fun savePackedToAssets(targetFolder: String, enumFile: String?, onProgress: (Int, Int) -> Unit) {
         val targetImagesDir = Paths.get(targetFolder, "images")
 
         // 1. 只处理有标注的图片
