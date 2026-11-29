@@ -9,6 +9,7 @@ import com.alicejump.okscripttoolkit.core.CocoImage
 import com.alicejump.okscripttoolkit.core.RuntimeTemplateSources
 import com.alicejump.okscripttoolkit.core.TemplateAssetDataService
 import com.alicejump.okscripttoolkit.core.TemplateExportFormat
+import com.alicejump.okscripttoolkit.core.TemplateEnumRevisionChangedException
 import com.alicejump.okscripttoolkit.core.TemplatePublishPolicy
 import com.alicejump.okscripttoolkit.core.WindowConfig
 import com.alicejump.okscripttoolkit.core.readTemplateFileRevision
@@ -21,6 +22,7 @@ import java.nio.file.Path
 import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertContentEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -74,7 +76,7 @@ class TemplatePublishFlowTest {
         assertTrue(review.revision != original, "the version must describe the displayed snapshot, not the later path contents")
         assertEquals("ApprovedLabels", review.className)
         val plan = TemplatePublishPlan(root, "assets", file.toString(), TemplateExportFormat.SPLIT, "authoring",
-            expectedEnumRevision = review.revision, enumClassName = review.className)
+            expectedEnumRevision = review.revision, enumClassName = review.className, enumPhysicalPath = review.physicalPath)
         assertIs<TemplatePublishPolicy.Validation.EnumChanged>(plan.validateBeforeWrite({ root }, { WindowConfig() }))
     }
 
@@ -92,6 +94,70 @@ class TemplatePublishFlowTest {
         }
     }
 
+    @Test fun `an initially unavailable Split target can return to format selection without losing enum options`() {
+        val root = TestTmp.create("publish-initial-format-change").toPath()
+        val choices = TemplatePublishChoices(TemplateExportFormat.SPLIT, "labels/ApprovedLabels.py", true)
+        val config = WindowConfig(templateFolderDeclared = true)
+        assertIs<TemplatePublishPolicy.Validation.SplitUnavailable>(TemplatePublishPolicy.validate(root, "assets", choices.format,
+            config, enumFile = root.resolve(choices.enumPath)))
+        choices.changeFormat { prior -> chooseTemplateExportFormat(prior) { initial -> assertEquals(0, initial); 1 } }
+        assertEquals(TemplateExportFormat.PACKED, choices.format)
+        assertEquals("labels/ApprovedLabels.py", choices.enumPath)
+        assertTrue(choices.enumPathDecided)
+        assertEquals(TemplatePublishPolicy.Validation.Ready, TemplatePublishPolicy.validate(root, "assets", choices.format,
+            config, enumFile = root.resolve(choices.enumPath)))
+        choices.changeFormat { null }
+        assertEquals(TemplateExportFormat.PACKED, choices.format, "cancelling the format dialog returns to the same options")
+        assertEquals("labels/ApprovedLabels.py", choices.enumPath)
+        assertTrue(choices.enumPathDecided)
+    }
+
+    @Test fun `enum confirmation binds the physical target even when both versions compare equal`() {
+        for (present in listOf(false, true)) {
+            val root = TestTmp.create("publish-enum-physical-$present").toPath()
+            val first = Files.createDirectories(root.resolve("first"))
+            val second = Files.createDirectories(root.resolve("second"))
+            val alias = runCatching { Files.createSymbolicLink(root.resolve("alias"), first) }.getOrNull() ?: return
+            if (present) {
+                Files.writeString(first.resolve("Labels.py"), "class ApprovedLabels:\n    pass\n")
+                Files.createLink(second.resolve("Labels.py"), first.resolve("Labels.py"))
+            }
+            val file = alias.resolve("Labels.py")
+            val review = readTemplateEnumForReview(file, "ApprovedLabels")
+            val plan = TemplatePublishPlan(root, "assets", file.toString(), TemplateExportFormat.SPLIT, "authoring",
+                expectedEnumRevision = review.revision, enumClassName = review.className, enumPhysicalPath = review.physicalPath)
+            assertEquals(first.resolve("Labels.py"), review.physicalPath)
+            assertTrue(templateEnumRevisionMatches(file, review.revision, review.physicalPath))
+            assertEquals(TemplatePublishPolicy.Validation.Ready, plan.validateBeforeWrite({ root }, { WindowConfig() }))
+            Files.delete(alias)
+            Files.createSymbolicLink(alias, second)
+            assertEquals(review.revision, readTemplateFileRevision(file), "Missing or hard-linked contents are the same reviewed version")
+            assertFalse(templateEnumRevisionMatches(file, review.revision, review.physicalPath), "the reviewed destination itself changed")
+            assertIs<TemplatePublishPolicy.Validation.EnumChanged>(plan.validateBeforeWrite({ root }, { WindowConfig() }))
+            assertEquals(file.toString(), plan.enumFile, "keep the logical path so core can also check alias changes during rendering")
+        }
+    }
+
+    @Test fun `retargeting the enum directory during its snapshot cannot approve a different missing destination`() {
+        val root = TestTmp.create("publish-enum-read-retarget").toPath()
+        val first = Files.createDirectories(root.resolve("first"))
+        val second = Files.createDirectories(root.resolve("second"))
+        val alias = runCatching { Files.createSymbolicLink(root.resolve("alias"), first) }.getOrNull() ?: return
+        val file = alias.resolve("Labels.py")
+        val error = assertFailsWith<TemplateEnumRevisionChangedException> {
+            readTemplateEnumForReview(file, "ApprovedLabels") { pinned ->
+                assertEquals(first.resolve("Labels.py"), pinned)
+                val snapshot = readTemplateFileSnapshot(pinned)
+                Files.delete(alias)
+                Files.createSymbolicLink(alias, second)
+                snapshot
+            }
+        }
+        assertEquals(file, error.file)
+        assertFalse(Files.exists(first.resolve("Labels.py")))
+        assertFalse(Files.exists(second.resolve("Labels.py")))
+    }
+
     @Test fun `final validation rejects enum creation deletion or editing after either format was reviewed`() {
         for (format in TemplateExportFormat.entries) for (change in listOf("create", "delete", "edit")) {
             val root = TestTmp.create("publish-enum-$format-$change").toPath()
@@ -99,7 +165,7 @@ class TemplatePublishFlowTest {
             if (change != "create") Files.writeString(file, "class ApprovedLabels:\n    pass\n")
             val review = readTemplateEnumForReview(file, "ApprovedLabels")
             val plan = TemplatePublishPlan(root, "assets", file.toString(), format, "authoring",
-                expectedEnumRevision = review.revision, enumClassName = review.className)
+                expectedEnumRevision = review.revision, enumClassName = review.className, enumPhysicalPath = review.physicalPath)
             assertEquals(TemplatePublishPolicy.Validation.Ready, plan.validateBeforeWrite({ root }, { WindowConfig() }))
             val validation = plan.validateBeforeWrite({ root }, {
                 if (change == "delete") Files.delete(file) else Files.writeString(file, "class ExternalLabels:\n    pass\n")
@@ -116,7 +182,7 @@ class TemplatePublishFlowTest {
         val file = Files.writeString(Files.createDirectories(root.resolve("labels")).resolve("Labels.py"), "class Labels:\n    pass\n")
         val review = readTemplateEnumForReview(file, "Labels")
         val plan = TemplatePublishPlan(root, "assets", file.toString(), TemplateExportFormat.PACKED, "authoring",
-            expectedEnumRevision = review.revision, enumClassName = review.className)
+            expectedEnumRevision = review.revision, enumClassName = review.className, enumPhysicalPath = review.physicalPath)
         assertEquals(TemplatePublishPolicy.Validation.Ready,
             plan.validateBeforeWrite({ root }, { WindowConfig(templateFolderDeclared = true) }))
         assertIs<TemplatePublishPolicy.Validation.EnumSplitConflict>(
@@ -143,7 +209,7 @@ class TemplatePublishFlowTest {
             val enumFile = root.resolve("${format.name}Labels.py")
             val review = readTemplateEnumForReview(enumFile, "ApprovedLabels")
             val plan = TemplatePublishPlan(root, "assets", enumFile.toString(), format, directory,
-                expectedEnumRevision = review.revision, enumClassName = review.className)
+                expectedEnumRevision = review.revision, enumClassName = review.className, enumPhysicalPath = review.physicalPath)
             val owned = plan.loadData(project)
             assertEquals(root.resolve(directory).resolve("coco_annotations.json"), owned.annotationFile)
             var switched = false
@@ -178,7 +244,7 @@ class TemplatePublishFlowTest {
             val review = readTemplateEnumForReview(enumFile, "ApprovedLabels")
             val format = if (scenario.startsWith("Packed")) TemplateExportFormat.PACKED else TemplateExportFormat.SPLIT
             val plan = TemplatePublishPlan(root, "assets", enumFile.toString(), format, "authoring",
-                expectedEnumRevision = review.revision, enumClassName = review.className)
+                expectedEnumRevision = review.revision, enumClassName = review.className, enumPhysicalPath = review.physicalPath)
             val assets = Files.createDirectories(plan.target)
             val images = Files.createDirectories(assets.resolve("images"))
             val oldImage = Files.writeString(images.resolve("old.png"), "old packed image")

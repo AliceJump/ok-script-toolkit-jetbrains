@@ -59,6 +59,22 @@ class RuntimeConfigRefreshTest {
     }
 
     @Test
+    fun `probing another root does not consume a pending forced refresh of the cached root`() {
+        val queue = ConfigProbeQueue()
+        assertTrue(queue.request("A", force = false, resolvedRoot = null))
+        assertFalse(queue.request("A", force = true, resolvedRoot = null))
+        assertFalse(queue.request("B", force = false, resolvedRoot = null))
+        // A completed after its config changed, and B became the reserved follow-up.
+        assertEquals("B", queue.finish("A"))
+        assertNull(queue.finish("B"))
+        assertTrue(queue.request("A", force = false, resolvedRoot = "A"),
+            "A's old cached result cannot suppress its unconsumed forced refresh")
+        assertNull(queue.finish("A"))
+        assertFalse(queue.request("A", force = false, resolvedRoot = "A"),
+            "starting A's replacement probe consumes exactly its own pending force")
+    }
+
+    @Test
     fun `config change is handled independently of the active Split directory`() {
         var probes = 0
         assertTrue(handleRuntimeConfigChange("config.py") { probes++ })

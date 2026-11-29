@@ -15,7 +15,13 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import java.nio.file.Path
 
-data class PositionPublishPlan(val format: PositionPublisherService.Format, val target: String, val root: Path)
+data class PositionPublishPlan(val format: PositionPublisherService.Format, val target: String, val root: Path) {
+    /** Match ConfigurablePositionPublisher's actual files, not the whole Python output directory. */
+    internal fun outputFiles(): List<Path> = when (format) {
+        PositionPublisherService.Format.JSON -> listOf(root.resolve(target).normalize())
+        PositionPublisherService.Format.PYTHON -> listOf("ScreenRatio.py", "PositionMap.py").map { root.resolve(target).resolve(it).normalize() }
+    }
+}
 
 /** Both writer attempts require a fresh group check, including after the overwrite dialog. */
 internal fun <T : Any> publishPositionsWithConfirmation(beforeWrite: () -> Boolean, publish: (Boolean) -> T,

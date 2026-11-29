@@ -2,7 +2,9 @@ package com.alicejump.okscripttoolkit.core
 
 import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import com.fasterxml.jackson.databind.ObjectMapper
+import java.awt.color.ColorSpace
 import java.awt.image.BufferedImage
+import java.awt.image.IndexColorModel
 import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -20,18 +22,53 @@ internal data class SplitTemplateFileOperations(
     val sameExistingFile: (Path, Path) -> Boolean = Files::isSameFile,
 )
 
+/** A reservation can span UI preparation and a worker without depending on thread-local state. */
+class TemplateExportReservation internal constructor(internal val keys: List<Path>) : AutoCloseable {
+    internal var closed = false
+    internal var users = 0
+    override fun close() = TemplateExportLocks.release(this)
+}
+
 /** Both formats share the same destination and optional enum, so only one may publish at a time. */
 internal object TemplateExportLocks {
-    private val active = mutableSetOf<Path>()
+    private val active = mutableSetOf<TemplateExportReservation>()
 
-    fun <T> withResources(target: Path, enumFile: Path? = null, additionalResources: List<Path> = emptyList(), action: () -> T): T {
-        val keys = (listOfNotNull(target, enumFile) + additionalResources).map(::resolveTemplatePhysicalPath).distinct().sortedBy { it.toString() }
+    private fun keys(target: Path, enumFile: Path?, additionalResources: List<Path>) =
+        (listOfNotNull(target, enumFile) + additionalResources).map(::resolveTemplatePhysicalPath).distinct().sortedBy { it.toString() }
+
+    fun reserve(target: Path, enumFile: Path? = null, additionalResources: List<Path> = emptyList()): TemplateExportReservation {
+        val keys = keys(target, enumFile, additionalResources)
         synchronized(active) {
-            val busy = keys.firstOrNull { key -> active.any { held -> key.startsWith(held) || held.startsWith(key) } }
+            val busy = keys.firstOrNull { key -> active.any { reservation -> reservation.keys.any { held -> key.startsWith(held) || held.startsWith(key) } } }
             if (busy != null) error(message("templateAsset.exportBusy", busy))
-            active.addAll(keys)
+            return TemplateExportReservation(keys).also(active::add)
         }
-        try { return action() } finally { synchronized(active) { active.removeAll(keys.toSet()) } }
+    }
+
+    internal fun release(reservation: TemplateExportReservation) = synchronized(active) {
+        reservation.closed = true
+        if (reservation.users == 0) active.remove(reservation)
+        Unit
+    }
+
+    fun <T> withResources(target: Path, enumFile: Path? = null, additionalResources: List<Path> = emptyList(),
+        reservation: TemplateExportReservation? = null, action: () -> T): T {
+        val owned = reservation ?: reserve(target, enumFile, additionalResources)
+        try {
+            val requested = keys(target, enumFile, additionalResources)
+            synchronized(active) {
+                check(!owned.closed && owned in active && requested.all { key -> owned.keys.any(key::startsWith) }) {
+                    message("templateAsset.exportOptionsChanged")
+                }
+                owned.users++
+            }
+            try { return action() } finally {
+                synchronized(active) {
+                    owned.users--
+                    if (owned.closed && owned.users == 0) active.remove(owned)
+                }
+            }
+        } finally { if (reservation == null) owned.close() }
     }
 }
 
@@ -93,9 +130,10 @@ object SplitTemplateExport {
         writeEnum: ((Path, List<String>) -> Unit)? = null,
         expectedEnumRevision: TemplateFileRevision?,
         beforeCommit: () -> Unit = {},
+        reservation: TemplateExportReservation? = null,
         onProgress: (Int, Int) -> Unit = { _, _ -> },
     ): Unit = export(data, sourceFolder, targetFolder, sourceText, enumFile, writeEnum, expectedEnumRevision,
-        beforeCommit, onProgress, SplitTemplateFileOperations())
+        beforeCommit, reservation, onProgress, SplitTemplateFileOperations())
 
     internal fun export(
         data: CocoData,
@@ -106,11 +144,13 @@ object SplitTemplateExport {
         writeEnum: ((Path, List<String>) -> Unit)? = null,
         expectedEnumRevision: TemplateFileRevision?,
         beforeCommit: () -> Unit = {},
+        reservation: TemplateExportReservation? = null,
         onProgress: (Int, Int) -> Unit = { _, _ -> },
         fileOperations: SplitTemplateFileOperations,
-    ): Unit = TemplateExportLocks.withResources(targetFolder, enumFile, listOf(targetFolder.resolve("templates"))) {
+    ): Unit = TemplateExportLocks.withResources(targetFolder, enumFile, listOf(targetFolder.resolve("templates")), reservation) {
         val source = resolveTemplatePhysicalPath(sourceFolder)
-        val output = resolveTemplatePhysicalPath(targetFolder.resolve("templates"))
+        val requestedOutput = targetFolder.resolve("templates")
+        val output = resolveTemplatePhysicalPath(requestedOutput)
         require(!output.startsWith(source) && !source.startsWith(output)) {
             message("templateAsset.splitSourceOverlap")
         }
@@ -145,9 +185,7 @@ object SplitTemplateExport {
                 val imagePath = sourceFolder.resolve(info.fileName).normalize()
                 require(isPathInsideRoot(sourceFolder.toString(), imagePath.toString())) { message("templateAsset.splitSourceOverlap") }
                 if (previousSource != imagePath) {
-                    previousImage = try { ImageIO.read(imagePath.toFile()) } catch (error: java.io.IOException) {
-                        throw IllegalStateException(message("templateAsset.splitReadImage", info.fileName), error)
-                    } ?: error(message("templateAsset.splitReadImage", info.fileName))
+                    previousImage = RuntimeTemplateSources.readCompleteImage(imagePath)
                     previousSource = imagePath
                 }
                 val image = checkNotNull(previousImage)
@@ -164,8 +202,9 @@ object SplitTemplateExport {
                 }
                 val filename = SplitTemplateFormat.filename(name, image.width, image.height, x1, y1)
                 val crop = BufferedImage(x2 - x1, y2 - y1, BufferedImage.TYPE_INT_RGB)
+                val rgbAt = splitRgbReader(image)
                 for (y in 0 until crop.height) for (x in 0 until crop.width) {
-                    crop.setRGB(x, y, if (name.startsWith("box_")) 0xffffff else image.getRGB(x + x1, y + y1))
+                    crop.setRGB(x, y, if (name.startsWith("box_")) 0xffffff else rgbAt(x + x1, y + y1))
                 }
                 val bytes = ByteArrayOutputStream().use { buffer ->
                     check(ImageIO.write(crop, "png", buffer)) { message("templateAsset.splitReadImage", info.fileName) }
@@ -232,6 +271,8 @@ object SplitTemplateExport {
                 probeTemplateFileRestoration(move.original, workspaces.getValue(move.destination.parent))
             }
             beforeCommit()
+            check(resolveTemplatePhysicalPath(requestedOutput) == output) { message("templateAsset.splitOutputChanged") }
+            if (enumFile != null && resolveTemplatePhysicalPath(enumFile) != enumTarget) throw TemplateEnumRevisionChangedException(enumFile)
             // Keep the final callback next to capture. Full content checks still follow each capture.
             require(existingFiles(output) == existing) { message("templateAsset.splitOutputChanged") }
             for (move in moves) requireTemplateFileMetadata(move.original, move.expected, move.changed)
@@ -271,6 +312,33 @@ object SplitTemplateExport {
                 enumStage?.toFile()?.deleteRecursively()
                 workspaces.values.forEach { it.toFile().deleteRecursively() }
             }
+        }
+    }
+
+    private fun splitRgbReader(image: BufferedImage): (Int, Int) -> Int {
+        val model = image.colorModel
+        val channels = when (model.colorSpace.type) {
+            ColorSpace.TYPE_GRAY -> 1
+            ColorSpace.TYPE_RGB -> 3
+            else -> 0
+        }
+        val bits = model.componentSize
+        if (model is IndexColorModel || image.isAlphaPremultiplied || channels == 0 ||
+            model.numColorComponents != channels || (0 until channels).any { bits[it] !in listOf(8, 16) }) {
+            // Palette RGB is already explicit; unusual non-PNG color models retain ImageIO's conversion.
+            return { x, y -> image.getRGB(x, y) }
+        }
+        val raster = image.raster
+        val shifts = IntArray(channels) { if (bits[it] == 16) 8 else 0 }
+        // cv2.imread keeps stored color samples, truncates 16-bit channels to their
+        // high byte and ignores alpha. getRGB would gamma-convert gray and round / 257.
+        return if (channels == 1) { x, y ->
+            val value = raster.getSample(x, y, 0) ushr shifts[0]
+            (value shl 16) or (value shl 8) or value
+        } else { x, y ->
+            ((raster.getSample(x, y, 0) ushr shifts[0]) shl 16) or
+                ((raster.getSample(x, y, 1) ushr shifts[1]) shl 8) or
+                (raster.getSample(x, y, 2) ushr shifts[2])
         }
     }
 

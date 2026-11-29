@@ -2,6 +2,7 @@ package com.alicejump.okscripttoolkit.core
 
 import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import com.fasterxml.jackson.databind.ObjectMapper
+import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -93,30 +94,34 @@ object RuntimeTemplateSources {
 
     private fun readSplitFile(file: Path, sourceRoot: Path): FeatureTemplate {
         val geometry = requireNotNull(SplitTemplateFormat.parse(file.fileName.toString())) { OkScriptToolkitBundle.message("templateAsset.splitInvalidFile", file) }
-        val (width, height) = try {
-            ImageIO.createImageInputStream(file.toFile()).use { input ->
-                requireNotNull(input) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
-                validatePngStream(input, file)
-                val readers = ImageIO.getImageReaders(input)
-                require(readers.hasNext()) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
-                val reader = readers.next()
-                try {
-                    reader.input = input
-                    // Header dimensions alone also succeed for broken/truncated pixel data.
-                    // Decode before this source is allowed to shadow a working Packed entry.
-                    val image = requireNotNull(reader.read(0)) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
-                    try { image.width to image.height } finally { image.flush() }
-                } finally { reader.dispose() }
-            }
-        } catch (error: IOException) {
-            throw IllegalArgumentException(OkScriptToolkitBundle.message("templateAsset.splitReadImage", file), error)
-        }
+        val image = readCompleteImage(file)
+        val (width, height) = try { image.width to image.height } finally { image.flush() }
         require(width > 0 && height > 0 && geometry.x.toLong() + width <= geometry.referenceWidth &&
             geometry.y.toLong() + height <= geometry.referenceHeight) {
             OkScriptToolkitBundle.message("templateAsset.splitInvalidGeometry", file)
         }
         // This bbox is for rendering the cropped file, never for editing the source image.
         return FeatureTemplate(geometry.name, file, intArrayOf(0, 0, width, height), width, height, sourceRoot, geometry)
+    }
+
+    /** Shared by runtime loading and Split export so damaged source pixels are never republished. */
+    internal fun readCompleteImage(file: Path): BufferedImage = try {
+        ImageIO.createImageInputStream(file.toFile()).use { input ->
+            requireNotNull(input) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
+            JpegExifOrientation.requireUnoriented(input)
+            validatePngStream(input, file)
+            val readers = ImageIO.getImageReaders(input)
+            require(readers.hasNext()) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
+            val reader = readers.next()
+            try {
+                reader.input = input
+                // Header dimensions alone also succeed for broken/truncated pixel data.
+                // Decode before this source is allowed to shadow a working Packed entry.
+                requireNotNull(reader.read(0)) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
+            } finally { reader.dispose() }
+        }
+    } catch (error: IOException) {
+        throw IllegalArgumentException(OkScriptToolkitBundle.message("templateAsset.splitReadImage", file), error)
     }
 
     private fun validatePngStream(input: ImageInputStream, file: Path) {
@@ -241,13 +246,22 @@ object RuntimeTemplateSources {
     /** A crop's output directory says nothing about the original authoring directory. */
     fun originalForSplit(feature: FeatureTemplate, authoringFiles: List<Path>): OriginalTemplate? {
         val geometry = feature.referenceGeometry ?: return null
-        val seen = mutableSetOf<Triple<Path?, Int?, Path>>()
+        val seen = mutableMapOf<Int?, MutableList<FeatureTemplate>>()
         val candidates = authoringFiles.flatMap { file -> cocoEntries(file, file.parent, useSplitGeometry = true) }
             .filter { it.name == feature.name && Files.isRegularFile(it.imagePath) }
-            .filter {
+            .filter { candidate ->
                 // A matching crop cannot identify a row; only aliases of the same source row collapse.
-                runCatching { seen.add(Triple(it.sourceAnnotationFile, it.sourceAnnotationIndex, it.imagePath.toRealPath())) }
-                    .getOrDefault(false)
+                // real paths resolve symlinks, but only isSameFile also recognizes hard links.
+                val sameIndex = seen.getOrPut(candidate.sourceAnnotationIndex) { mutableListOf() }
+                val duplicate = candidate.sourceAnnotationIndex != null && sameIndex.any { prior ->
+                    runCatching {
+                        prior.sourceAnnotationFile != null && candidate.sourceAnnotationFile != null &&
+                            Files.isSameFile(prior.sourceAnnotationFile, candidate.sourceAnnotationFile) &&
+                            Files.isSameFile(prior.imagePath, candidate.imagePath)
+                    }.getOrDefault(false)
+                }
+                if (!duplicate) sameIndex += candidate
+                !duplicate
             }
         val matches = candidates.filter { candidate ->
                 candidate.bbox.contentEquals(intArrayOf(geometry.x, geometry.y, feature.width, feature.height)) &&
@@ -270,7 +284,13 @@ object RuntimeTemplateSources {
             // The editor must select this exact source row, even when another row shares its name.
             val annotationId = it.sourceAnnotationId ?: return null
             val annotationFile = it.sourceAnnotationFile ?: return null
-            OriginalTemplate(it.imagePath, it.bbox, annotationId, annotationFile)
+            runCatching {
+                val image = readCompleteImage(it.imagePath)
+                try {
+                    if (image.width == geometry.referenceWidth && image.height == geometry.referenceHeight)
+                        OriginalTemplate(it.imagePath, it.bbox, annotationId, annotationFile) else null
+                } finally { image.flush() }
+            }.getOrNull()
         }
     }
 }

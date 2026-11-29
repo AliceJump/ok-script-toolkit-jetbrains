@@ -55,6 +55,54 @@ class TemplatePublishPolicyTest {
     }
 
     @Test
+    fun `unknown main configuration permits custom Split only without an enum`() {
+        val root = TestTmp.create("template-custom-unknown-enum").toPath()
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validate(root, "ok_tasks/assets", TemplateExportFormat.SPLIT, null))
+        assertEquals(TemplatePublishPolicy.Validation.EnumConfigUnavailable,
+            TemplatePublishPolicy.validate(root, "ok_tasks/assets", TemplateExportFormat.SPLIT, null,
+                enumFile = root.resolve("reviewed/Labels.py")))
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validate(root, "ok_tasks/assets", TemplateExportFormat.SPLIT, WindowConfig(),
+                enumFile = root.resolve("reviewed/Labels.py")))
+    }
+
+    @Test
+    fun `combined position files cannot overlap either active Split source and unknown config blocks the group`() {
+        val root = TestTmp.create("template-position-source-conflict").toPath()
+        for (source in listOf("assets/templates", "ok_tasks/assets/templates")) {
+            val conflict = assertIs<TemplatePublishPolicy.Validation.PositionSplitConflict>(
+                TemplatePublishPolicy.validatePositionOutputs(root, listOf(root.resolve(source).resolve("positions.json")), WindowConfig()))
+            assertEquals(root.resolve(source), conflict.folder)
+        }
+        assertIs<TemplatePublishPolicy.Validation.PositionSplitConflict>(TemplatePublishPolicy.validatePositionOutputs(root,
+            listOf(root.resolve("data/positions.json")), WindowConfig(templateFolder = "data/positions.json/templates", templateFolderDeclared = true)),
+            "a position file cannot replace an ancestor of the active folder")
+        assertEquals(TemplatePublishPolicy.Validation.PositionConfigUnavailable,
+            TemplatePublishPolicy.validatePositionOutputs(root, listOf(root.resolve("positions.json")), null))
+        assertEquals(TemplatePublishPolicy.Validation.Ready, TemplatePublishPolicy.validatePositionOutputs(root, emptyList(), null),
+            "a standalone template without position outputs retains its existing configuration policy")
+    }
+
+    @Test
+    fun `position protection resolves physical aliases and checks actual files rather than their whole parent folder`() {
+        val root = TestTmp.create("template-position-source-alias").toPath()
+        val runtime = Files.createDirectories(root.resolve("runtime"))
+        val alias = runCatching { Files.createSymbolicLink(root.resolve("alias"), runtime) }.getOrNull() ?: return
+        val config = WindowConfig(templateFolder = "runtime", templateFolderDeclared = true)
+        assertIs<TemplatePublishPolicy.Validation.PositionSplitConflict>(TemplatePublishPolicy.validatePositionOutputs(root,
+            listOf(alias.resolve("missing/positions.json")), config))
+        assertIs<TemplatePublishPolicy.Validation.PositionSplitConflict>(TemplatePublishPolicy.validatePositionOutputs(root,
+            listOf(runtime.resolve("ScreenRatio.py"), runtime.resolve("PositionMap.py")),
+            WindowConfig(templateFolder = "alias", templateFolderDeclared = true)))
+        assertEquals(TemplatePublishPolicy.Validation.Ready, TemplatePublishPolicy.validatePositionOutputs(root,
+            listOf(root.resolve("ScreenRatio.py"), root.resolve("PositionMap.py")), config),
+            "sibling position files do not replace a nested active directory")
+        assertEquals(TemplatePublishPolicy.Validation.Ready, TemplatePublishPolicy.validatePositionOutputs(root,
+            listOf(root.resolve("runtime-other/positions.json")), config))
+    }
+
+    @Test
     fun `Packed warning uses actual enabled folder for the selected source without changing it`() {
         val root = TestTmp.create("template-publish-shadow").toPath()
         val main = root.resolve("features")
@@ -185,12 +233,12 @@ class TemplatePublishPolicyTest {
         assertEquals(TemplatePublishPolicy.Validation.Ready,
             TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, WindowConfig(templateFolderDeclared = true),
                 enumFile = root.resolve("assets/templates/Labels.py")), "an explicitly disabled main directory is not active")
-        assertIs<TemplatePublishPolicy.Validation.EnumSplitConflict>(
+        assertIs<TemplatePublishPolicy.Validation.EnumConfigUnavailable>(
             TemplatePublishPolicy.validate(root, "ok_tasks/assets", TemplateExportFormat.SPLIT, null,
-                enumFile = root.resolve("ok_tasks/assets/templates/Labels.py")), "custom remains active when the main probe fails")
-        assertIs<TemplatePublishPolicy.Validation.EnumSplitConflict>(
+                enumFile = root.resolve("ok_tasks/assets/templates/Labels.py")), "an unknown main source may overlap this otherwise fixed custom target")
+        assertIs<TemplatePublishPolicy.Validation.EnumConfigUnavailable>(
             TemplatePublishPolicy.validate(root, "ok_tasks/assets", TemplateExportFormat.SPLIT, null,
-                enumFile = root.resolve("assets/templates/Labels.py")), "an unknown main configuration still protects its default Split folder")
+                enumFile = root.resolve("assets/templates/Labels.py")), "unknown configuration cannot approve any enum output")
         assertIs<TemplatePublishPolicy.Validation.EnumSplitConflict>(
             TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED,
                 WindowConfig(templateFolder = "Labels.py/templates", templateFolderDeclared = true), enumFile = root.resolve("Labels.py")),

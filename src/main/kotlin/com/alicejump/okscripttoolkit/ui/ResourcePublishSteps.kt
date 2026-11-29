@@ -1,8 +1,33 @@
 package com.alicejump.okscripttoolkit.ui
 
+import com.alicejump.okscripttoolkit.core.TemplateExportFormat
+import com.alicejump.okscripttoolkit.core.TemplateExportLocks
+import com.alicejump.okscripttoolkit.core.TemplateExportReservation
+import com.alicejump.okscripttoolkit.core.resolveTemplatePhysicalPath
 import java.nio.file.Path
 
 internal data class ResourcePublishPlans<T : Any, P : Any>(val template: T?, val positions: P?)
+
+/** Own a combined group's reservation until it is handed to the template worker. */
+internal class TemplatePublishReservationHolder : AutoCloseable {
+    private var reservation: TemplateExportReservation? = null
+
+    fun reserve(plan: TemplatePublishPlan) {
+        val enum = plan.enumFile?.let(Path::of)
+        val additional = if (plan.format == TemplateExportFormat.SPLIT) listOf(plan.target.resolve("templates")) else emptyList()
+        val keys = (listOfNotNull(plan.target, enum) + additional).map(::resolveTemplatePhysicalPath)
+        if (reservation?.let { current -> keys.all { key -> current.keys.any { key.startsWith(it) } } } == true) return
+        close()
+        reservation = TemplateExportLocks.reserve(plan.target, enum, additional)
+    }
+
+    fun take(): TemplateExportReservation? = reservation.also { reservation = null }
+
+    override fun close() {
+        reservation?.close()
+        reservation = null
+    }
+}
 
 internal fun publishRootsMatch(root: Path, currentRoot: Path?, templateRoot: Path?, positionRoot: Path?): Boolean {
     val expected = root.toAbsolutePath().normalize()

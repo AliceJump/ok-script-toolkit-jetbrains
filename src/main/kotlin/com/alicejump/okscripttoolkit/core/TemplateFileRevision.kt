@@ -21,11 +21,15 @@ class TemplateFileChangedDuringReadException(val file: Path) : IllegalStateExcep
     OkScriptToolkitBundle.message("templateAsset.exportReadChanged", file),
 )
 
+class TemplateFileNotRegularException(val file: Path) : IllegalArgumentException(
+    OkScriptToolkitBundle.message("templateAsset.exportNotRegularFile", file),
+)
+
 /** Hash one stable version, keeping identity comparable across our own rename/link operations. */
 private fun readTemplateFile(file: Path, includeBytes: Boolean): TemplateFileSnapshot {
     val before = try { Files.readAttributes(file, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
     catch (_: NoSuchFileException) { return TemplateFileSnapshot(byteArrayOf(), TemplateFileRevision.Missing) }
-    require(before.isRegularFile) { OkScriptToolkitBundle.message("templateAsset.exportNotRegularFile", file) }
+    if (!before.isRegularFile) throw TemplateFileNotRegularException(file)
     val hash = MessageDigest.getInstance("SHA-256")
     val content = if (includeBytes) ByteArrayOutputStream() else null
     Files.newInputStream(file, NOFOLLOW_LINKS).use { input ->
@@ -73,8 +77,10 @@ internal fun requireTemplateFileRevision(
     changed: () -> RuntimeException,
     readRevision: (Path) -> TemplateFileRevision = ::readTemplateFileRevision,
 ): TemplateFileRevision {
-    val current = try { readRevision(file) } catch (_: TemplateFileChangedDuringReadException) { throw changed() } catch (_: NoSuchFileException) {
-        val confirmed = try { readRevision(file) } catch (_: TemplateFileChangedDuringReadException) { throw changed() } catch (retryError: NoSuchFileException) {
+    val current = try { readRevision(file) } catch (_: TemplateFileChangedDuringReadException) { throw changed() }
+    catch (_: TemplateFileNotRegularException) { throw changed() } catch (_: NoSuchFileException) {
+        val confirmed = try { readRevision(file) } catch (_: TemplateFileChangedDuringReadException) { throw changed() }
+        catch (_: TemplateFileNotRegularException) { throw changed() } catch (retryError: NoSuchFileException) {
             val attributes = try { Files.readAttributes(file, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
             catch (_: NoSuchFileException) { null }
             if (attributes == null) throw changed()

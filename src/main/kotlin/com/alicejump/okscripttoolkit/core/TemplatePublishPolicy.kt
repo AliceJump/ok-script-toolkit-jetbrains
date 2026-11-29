@@ -20,8 +20,12 @@ internal object TemplatePublishPolicy {
         data object PackedConfigUnavailable : Validation
         data class ConfirmPacked(val warning: PackedWarning) : Validation
         data class EnumSplitConflict(val folder: Path) : Validation
+        data object EnumConfigUnavailable : Validation
         data class InvalidEnumPath(val file: Path) : Validation
         data class EnumChanged(val file: Path) : Validation
+        data class PositionSplitConflict(val folder: Path) : Validation
+        data object PositionConfigUnavailable : Validation
+        data class InvalidPositionPath(val file: Path, val reason: String) : Validation
     }
 
     /** Re-evaluate the current configuration and source; acknowledgements apply only to the same warning. */
@@ -29,6 +33,7 @@ internal object TemplatePublishPolicy {
                  confirmed: Set<PackedWarning> = emptySet(), enumFile: Path? = null): Validation {
         if (format == TemplateExportFormat.PACKED && config == null) return Validation.PackedConfigUnavailable
         if (enumFile != null) {
+            if (config == null) return Validation.EnumConfigUnavailable
             if (!isPathInsideRoot(root.toString(), enumFile.toString())) return Validation.InvalidEnumPath(enumFile)
             try {
                 val enumPath = physicalPath(enumFile)
@@ -62,6 +67,24 @@ internal object TemplatePublishPolicy {
             else prior == warning
         }
         return if (accepted) Validation.Ready else Validation.ConfirmPacked(warning)
+    }
+
+    /** Combined publishing must protect every active Split source before any position output is written. */
+    fun validatePositionOutputs(root: Path, files: List<Path>, config: WindowConfig?): Validation {
+        if (files.isEmpty()) return Validation.Ready
+        if (config == null) return Validation.PositionConfigUnavailable
+        for (file in files) {
+            try {
+                val output = physicalPath(file)
+                for (folder in protectedSplitFolders(root, config)) {
+                    val source = physicalPath(folder)
+                    if (output.startsWith(source) || source.startsWith(output)) return Validation.PositionSplitConflict(folder)
+                }
+            } catch (error: Exception) {
+                return Validation.InvalidPositionPath(file, error.message ?: error.javaClass.simpleName)
+            }
+        }
+        return Validation.Ready
     }
 
     private fun protectedSplitFolders(root: Path, config: WindowConfig?): List<Path> = listOfNotNull(

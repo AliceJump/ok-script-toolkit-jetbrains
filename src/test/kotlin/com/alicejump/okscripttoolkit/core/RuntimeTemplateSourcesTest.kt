@@ -301,6 +301,60 @@ class RuntimeTemplateSourcesTest {
     }
 
     @Test
+    fun `hard linked COCO and image aliases collapse only the same physical source row`() {
+        val root = TestTmp.create("runtime-split-hard-linked-source").toPath()
+        val authoring = source(root)
+        val original = authoring.resolveSibling("original.png")
+        val customFolder = Files.createDirectories(root.resolve("ok_tasks/ok_templates"))
+        val alias = Files.createLink(customFolder.resolve("coco_annotations.json"), authoring)
+        val imageAlias = Files.createLink(customFolder.resolve("original.png"), original)
+        assertTrue(Files.isSameFile(authoring, alias))
+        assertTrue(Files.isSameFile(original, imageAlias))
+        assertFalse(authoring.toRealPath() == alias.toRealPath(), "hard links keep different real paths")
+        val folder = root.resolve("assets/templates")
+        png(folder.resolve("button_20x12_2_3.png"), 4, 2)
+        val runtime = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
+        val resolved = assertNotNull(RuntimeTemplateSources.originalForSplit(runtime, listOf(authoring, alias)))
+        assertEquals(original, resolved.imagePath)
+        assertEquals(authoring.toRealPath(), resolved.sourceAnnotationFile)
+        assertEquals(1, resolved.annotationId)
+
+        Files.delete(alias)
+        Files.copy(authoring, alias)
+        assertFalse(Files.isSameFile(authoring, alias))
+        assertNull(RuntimeTemplateSources.originalForSplit(runtime, listOf(authoring, alias)),
+            "independent COCO files with identical bytes still own different annotations")
+        Files.delete(alias)
+        Files.createLink(alias, authoring)
+        Files.delete(imageAlias)
+        Files.copy(original, imageAlias)
+        assertFalse(Files.isSameFile(original, imageAlias))
+        assertNull(RuntimeTemplateSources.originalForSplit(runtime, listOf(authoring, alias)),
+            "the same COCO row resolved against distinct image files remains ambiguous")
+    }
+
+    @Test
+    fun `an original with matching header geometry still requires complete pixel data`() {
+        val root = TestTmp.create("runtime-split-original-pixels").toPath()
+        val authoring = source(root)
+        val original = authoring.resolveSibling("original.png")
+        val folder = root.resolve("assets/templates")
+        png(folder.resolve("button_20x12_2_3.png"), 4, 2)
+        val runtime = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
+        assertNotNull(RuntimeTemplateSources.originalForSplit(runtime, listOf(authoring)))
+        val bytes = Files.readAllBytes(original)
+        val stamp = Files.getLastModifiedTime(original)
+        Files.write(original, bytes.copyOf(33))
+        Files.setLastModifiedTime(original, stamp)
+        assertNull(RuntimeTemplateSources.originalForSplit(runtime, listOf(authoring)),
+            "the IHDR dimensions do not prove that the original can be displayed")
+        Files.write(original, bytes)
+        Files.setLastModifiedTime(original, stamp)
+        assertEquals(original, assertNotNull(RuntimeTemplateSources.originalForSplit(runtime, listOf(authoring))).imagePath,
+            "repairing the pixels restores navigation without changing source geometry")
+    }
+
+    @Test
     fun `unknown runtime file and out-of-bounds crop cannot produce misleading previews`() {
         val root = TestTmp.create("runtime-split-invalid").toPath()
         val folder = Files.createDirectories(root.resolve("assets/templates"))

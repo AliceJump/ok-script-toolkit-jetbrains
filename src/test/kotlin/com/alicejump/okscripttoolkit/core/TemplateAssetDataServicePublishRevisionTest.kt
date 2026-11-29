@@ -7,6 +7,8 @@ import java.awt.image.BufferedImage
 import java.lang.reflect.Proxy
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.FileSystemException
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -15,6 +17,15 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class TemplateAssetDataServicePublishRevisionTest {
+    private fun symbolicLink(link: Path, target: Path): Path = try { Files.createSymbolicLink(link, target) }
+    catch (error: UnsupportedOperationException) { assumeTrue(false, "symbolic links are not supported: $error"); throw error }
+    catch (error: FileSystemException) {
+        val reason = error.reason.orEmpty().lowercase()
+        if (reason.contains("not supported") || (System.getProperty("os.name").startsWith("Windows") && reason.contains("privilege"))) {
+            assumeTrue(false, "symbolic links are unavailable: $error")
+        }
+        throw error
+    }
     private data class Fixture(val root: Path, val assets: Path, val service: TemplateAssetDataService)
 
     private fun fixture(): Fixture {
@@ -208,5 +219,88 @@ class TemplateAssetDataServicePublishRevisionTest {
 
     private fun exportStage(assets: Path): Path? = Files.list(assets).use { entries ->
         entries.filter { it.fileName.toString().startsWith(".ok-toolkit-export-") }.findFirst().orElse(null)
+    }
+
+    @Test
+    fun `both formats reject final callback enum alias redirects even between missing files`() {
+        for (format in TemplateExportFormat.entries) {
+            val f = fixture()
+            val first = Files.createDirectories(f.assets.resolve("images/a"))
+            val second = Files.createDirectories(f.assets.resolve("images/b"))
+            val alias = symbolicLink(f.root.resolve("labels"), first)
+            val enumFile = alias.resolve("Labels.py")
+            var validated = false
+            assertFailsWith<TemplateEnumRevisionChangedException> {
+                f.service.saveToAssets(f.assets.toString(), true, enumFile.toString(), format,
+                    expectedEnumRevision = TemplateFileRevision.Missing, enumClassName = "ApprovedLabels", beforeCommit = {
+                        assertTrue(exportStage(f.assets) != null || Files.list(f.assets.resolve("templates")).use { entries ->
+                            entries.anyMatch { it.fileName.toString().startsWith(".ok-toolkit-split-") }
+                        })
+                        Files.delete(alias)
+                        Files.createSymbolicLink(alias, second)
+                        validated = true
+                    }) { _, _ -> }
+            }
+            assertTrue(validated)
+            assertOriginalOutputs(f)
+            for (directory in listOf(first, second)) assertEquals(emptyList(), Files.list(directory).use { it.toList() },
+                "neither alias target may receive an enum or orphaned staging")
+            assertEquals(null, exportStage(f.assets))
+        }
+    }
+
+    @Test
+    fun `both formats reject target folder aliases redirected after all staging`() {
+        for (format in TemplateExportFormat.entries) {
+            val f = fixture()
+            val other = Files.createDirectories(f.root.resolve("other-assets"))
+            Files.writeString(other.resolve("keep.txt"), "external target")
+            val alias = symbolicLink(f.root.resolve("publish-assets"), f.assets)
+            val enumFile = f.root.resolve("Labels.py")
+            val error = assertFailsWith<IllegalStateException> {
+                f.service.saveToAssets(alias.toString(), true, enumFile.toString(), format,
+                    expectedEnumRevision = TemplateFileRevision.Missing, enumClassName = "ApprovedLabels", beforeCommit = {
+                        Files.delete(alias)
+                        Files.createSymbolicLink(alias, other)
+                    }) { _, _ -> }
+            }
+            assertEquals(OkScriptToolkitBundle.message(if (format == TemplateExportFormat.SPLIT)
+                "templateAsset.splitOutputChanged" else "templateAsset.exportOptionsChanged"), error.message)
+            assertOriginalOutputs(f)
+            assertFalse(Files.exists(enumFile))
+            assertEquals(listOf("keep.txt"), Files.list(other).use { entries -> entries.map { it.fileName.toString() }.toList() })
+            assertEquals("external target", Files.readString(other.resolve("keep.txt")))
+            assertFalse(Files.walk(f.assets).use { entries -> entries.anyMatch { it.fileName.toString().startsWith(".ok-toolkit-") } })
+        }
+    }
+
+    @Test
+    fun `Split templates and Packed images aliases stay bound through the final callback`() {
+        for (format in TemplateExportFormat.entries) {
+            val f = fixture()
+            val name = if (format == TemplateExportFormat.SPLIT) "templates" else "images"
+            val requested = f.assets.resolve(name)
+            val original = Files.move(requested, f.root.resolve("original-$name"))
+            val replacement = Files.createDirectories(f.root.resolve("replacement-$name"))
+            Files.writeString(replacement.resolve("keep.txt"), "external replacement")
+            symbolicLink(requested, original)
+            val enumFile = f.root.resolve("Labels.py")
+            val error = assertFailsWith<IllegalStateException> {
+                f.service.saveToAssets(f.assets.toString(), true, enumFile.toString(), format,
+                    expectedEnumRevision = TemplateFileRevision.Missing, enumClassName = "ApprovedLabels", beforeCommit = {
+                        Files.delete(requested)
+                        Files.createSymbolicLink(requested, replacement)
+                    }) { _, _ -> }
+            }
+            assertEquals(OkScriptToolkitBundle.message(if (format == TemplateExportFormat.SPLIT)
+                "templateAsset.splitOutputChanged" else "templateAsset.exportOptionsChanged"), error.message)
+            val oldName = if (format == TemplateExportFormat.SPLIT) "old_20x12_0_0.png" else "old.png"
+            assertEquals(listOf(oldName), Files.list(original).use { entries -> entries.map { it.fileName.toString() }.toList() })
+            assertEquals(if (format == TemplateExportFormat.SPLIT) "old Split crop" else "old packed image", Files.readString(original.resolve(oldName)))
+            assertEquals("old packed annotations", Files.readString(f.assets.resolve("coco_annotations.json")))
+            assertEquals(listOf("keep.txt"), Files.list(replacement).use { entries -> entries.map { it.fileName.toString() }.toList() })
+            assertFalse(Files.exists(enumFile))
+            assertEquals(null, exportStage(f.assets))
+        }
     }
 }

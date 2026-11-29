@@ -18,12 +18,14 @@ import com.alicejump.okscripttoolkit.core.labelEnumPathInputError
 import com.alicejump.okscripttoolkit.core.normalizeLabelEnumFile
 import com.alicejump.okscripttoolkit.core.readTemplateFileRevision
 import com.alicejump.okscripttoolkit.core.readTemplateFileSnapshot
+import com.alicejump.okscripttoolkit.core.resolveTemplatePhysicalPath
 import com.alicejump.okscripttoolkit.settings.OkScriptToolkitSettings
 import com.intellij.openapi.components.service
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.ByteBuffer
 
@@ -40,20 +42,24 @@ internal data class TemplatePublishPlan(
     val confirmedPackedWarnings: Set<TemplatePublishPolicy.PackedWarning> = emptySet(),
     val expectedEnumRevision: TemplateFileRevision? = null,
     val enumClassName: String? = null,
+    val enumPhysicalPath: Path? = null,
 ) {
     val target: Path get() = root.resolve(targetName)
     fun reuseFor(currentRoot: Path?): TemplatePublishPlan? =
         takeIf { currentRoot != null && root.toAbsolutePath().normalize() == currentRoot.toAbsolutePath().normalize() }
 
-    fun validateBeforeWrite(currentRoot: () -> Path?, readConfig: () -> WindowConfig?): TemplatePublishPolicy.Validation {
+    fun validateBeforeWrite(currentRoot: () -> Path?, readConfig: () -> WindowConfig?,
+                            positionOutputs: List<Path> = emptyList()): TemplatePublishPolicy.Validation {
         if (reuseFor(currentRoot()) == null) return TemplatePublishPolicy.Validation.ProjectChanged
         val config = readConfig()
         if (reuseFor(currentRoot()) == null) return TemplatePublishPolicy.Validation.ProjectChanged
+        val positionValidation = TemplatePublishPolicy.validatePositionOutputs(root, positionOutputs, config)
+        if (positionValidation != TemplatePublishPolicy.Validation.Ready) return positionValidation
         val enumPath = enumFile?.let(Path::of)
         val validation = TemplatePublishPolicy.validate(root, targetName, format, config, confirmedPackedWarnings, enumPath)
         if (reuseFor(currentRoot()) == null) return TemplatePublishPolicy.Validation.ProjectChanged
         if (enumPath != null && (validation == TemplatePublishPolicy.Validation.Ready || validation is TemplatePublishPolicy.Validation.ConfirmPacked) &&
-            (enumClassName == null || !templateEnumRevisionMatches(enumPath, expectedEnumRevision)))
+            (enumClassName == null || !templateEnumRevisionMatches(enumPath, expectedEnumRevision, enumPhysicalPath)))
             return TemplatePublishPolicy.Validation.EnumChanged(enumPath)
         return validation
     }
@@ -69,15 +75,20 @@ internal data class TemplatePublishPlan(
     }
 }
 
-internal data class TemplateEnumReview(val text: String?, val revision: TemplateFileRevision, val className: String)
+internal data class TemplateEnumReview(val text: String?, val revision: TemplateFileRevision, val className: String, val physicalPath: Path)
 
 /** Pair the displayed class with the same stable file version that will be required at commit. */
 internal fun readTemplateEnumForReview(file: Path, className: String,
                                        readSnapshot: (Path) -> TemplateFileSnapshot = ::readTemplateFileSnapshot): TemplateEnumReview {
-    val snapshot = readSnapshot(file)
+    require(!Files.exists(file, NOFOLLOW_LINKS) || Files.isRegularFile(file, NOFOLLOW_LINKS)) {
+        OkScriptToolkitBundle.message("templateAsset.exportNotRegularFile", file)
+    }
+    val physicalPath = resolveTemplatePhysicalPath(file)
+    val snapshot = readSnapshot(physicalPath)
+    if (resolveTemplatePhysicalPath(file) != physicalPath) throw TemplateEnumRevisionChangedException(file)
     val text = if (snapshot.revision == TemplateFileRevision.Missing) null else
         Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(snapshot.bytes)).toString()
-    return TemplateEnumReview(text, snapshot.revision, LabelEnumGuard.writableClassName(className))
+    return TemplateEnumReview(text, snapshot.revision, LabelEnumGuard.writableClassName(className), physicalPath)
 }
 
 /** Retrying a stale plan must still offer both formats, with the prior selection as the default. */
@@ -88,8 +99,18 @@ internal fun chooseTemplateExportFormat(previous: TemplateExportFormat?, choose:
         else -> null
     }
 
-private fun templateEnumRevisionMatches(file: Path, expected: TemplateFileRevision?): Boolean =
-    expected != null && runCatching { readTemplateFileRevision(file) == expected }.getOrDefault(false)
+/** The target picker can return to format selection without discarding its editable options. */
+internal class TemplatePublishChoices(var format: TemplateExportFormat, var enumPath: String, var enumPathDecided: Boolean) {
+    fun changeFormat(choose: (TemplateExportFormat) -> TemplateExportFormat?) {
+        choose(format)?.let { format = it }
+    }
+}
+
+internal fun templateEnumRevisionMatches(file: Path, expected: TemplateFileRevision?, physicalPath: Path?): Boolean =
+    expected != null && physicalPath != null && runCatching {
+        resolveTemplatePhysicalPath(file) == physicalPath && readTemplateFileRevision(physicalPath) == expected &&
+            resolveTemplatePhysicalPath(file) == physicalPath
+    }.getOrDefault(false)
 
 /** 枚举设置、框架路径后备和覆盖确认共用实际发布链。 */
 internal object TemplatePublishFlow {
@@ -108,36 +129,41 @@ internal object TemplatePublishFlow {
             Messages.showWarningDialog(project, AnnotationUiBundle.message("publish.noTemplates"), publishTitle())
             return null
         }
-        val format = chooseTemplateExportFormat(resumed?.format) { initial ->
+        fun chooseFormat(previousFormat: TemplateExportFormat?) = chooseTemplateExportFormat(previousFormat) { initial ->
             ChooseDialog.show(project, message("templateAsset.exportFormatPrompt"), publishTitle(),
                 listOf(message("templateAsset.exportSplit"), message("templateAsset.exportPacked")), initial)
-        } ?: return null
-        var enumPath = if (resumed == null) settings.labelEnumPath() else
-            resumed.enumFile?.let { root.relativize(Path.of(it)).toString().replace('\\', '/') }.orEmpty()
+        }
+        val choices = TemplatePublishChoices(chooseFormat(resumed?.format) ?: return null,
+            if (resumed == null) settings.labelEnumPath() else
+                resumed.enumFile?.let { root.relativize(Path.of(it)).toString().replace('\\', '/') }.orEmpty(),
+            resumed != null)
         val confirmed = resumed?.confirmedPackedWarnings?.toMutableSet() ?: mutableSetOf()
         if (!ProgressManager.getInstance().runProcessWithProgressSynchronously({
             val discovered = probeConfig(project, root)?.labelEnumRelativePath
-            if (resumed == null && enumPath.isBlank() && discovered != null && labelEnumPathInputError(discovered) == null) {
-                enumPath = normalizeLabelEnumFile(discovered).orEmpty()
+            if (resumed == null && choices.enumPath.isBlank() && discovered != null && labelEnumPathInputError(discovered) == null) {
+                choices.enumPath = normalizeLabelEnumFile(discovered).orEmpty()
             }
         }, message("templateAsset.exportProbeConfig"), true, project)) return null
-        var decided = resumed != null
         val targets = listOf("assets", "ok_tasks/assets")
         chooseTarget@ while (true) {
             var targetName: String
             while (true) {
                 val options = SaveToAssetsFlow.options(targets,
-                    SaveToAssetsFlow.choiceLine(message("templateAsset.exportEnumPathChoice"), enumPath,
+                    SaveToAssetsFlow.choiceLine(message("templateAsset.exportEnumPathChoice"), choices.enumPath,
                         message("templateAsset.exportEnumPathNotSet")),
                     SaveToAssetsFlow.choiceLine(message("templateAsset.exportEnumNameChoice"), settings.rawLabelEnumName(),
                         message("templateAsset.exportEnumNameDerived")))
                 val index = ChooseDialog.show(project, AnnotationUiBundle.message("publish.templateTarget"),
-                    publishTitle(), options.labels) ?: return null
+                    publishTitle(), options.labels + message("templateAsset.exportChangeFormat")) ?: return null
+                if (index == options.labels.size) {
+                    choices.changeFormat(::chooseFormat)
+                    continue
+                }
                 when (options.roleOf(index)) {
                     SaveToAssetsFlow.Choice.TARGET -> {
                         val selected = targets[index]
-                        val enumFile = enumPath.takeIf { it.isNotBlank() }?.let { root.resolve(it).normalize() }
-                        val validation = validateFresh(project, root, selected, format, confirmed, enumFile) ?: return null
+                        val enumFile = choices.enumPath.takeIf { it.isNotBlank() }?.let { root.resolve(it).normalize() }
+                        val validation = validateFresh(project, root, selected, choices.format, confirmed, enumFile) ?: return null
                         if (validation != TemplatePublishPolicy.Validation.Ready) {
                             showBlocked(project, validation)
                             continue
@@ -151,22 +177,22 @@ internal object TemplatePublishFlow {
                         settings.setLabelEnumName(value.trim())
                     }
                     SaveToAssetsFlow.Choice.ENUM_PATH -> {
-                        val value = inputPath(project, enumPath) ?: continue
+                        val value = inputPath(project, choices.enumPath) ?: continue
                         if (labelEnumPathInputError(value) != null) { invalidPath(project); continue }
-                        enumPath = normalizeLabelEnumFile(value).orEmpty()
-                        settings.setLabelEnumPath(enumPath)
-                        decided = true
+                        choices.enumPath = normalizeLabelEnumFile(value).orEmpty()
+                        settings.setLabelEnumPath(choices.enumPath)
+                        choices.enumPathDecided = true
                     }
                 }
             }
-            if (SaveToAssetsFlow.needsEnumPathPrompt(enumPath.takeIf { it.isNotBlank() }, decided)) {
+            if (SaveToAssetsFlow.needsEnumPathPrompt(choices.enumPath.takeIf { it.isNotBlank() }, choices.enumPathDecided)) {
                 val value = inputPath(project, SaveToAssetsFlow.derivedEnumPath(targetName)) ?: return null
                 if (labelEnumPathInputError(value) != null) { invalidPath(project); return null }
-                enumPath = normalizeLabelEnumFile(value).orEmpty()
-                settings.setLabelEnumPath(enumPath)
-                decided = true
+                choices.enumPath = normalizeLabelEnumFile(value).orEmpty()
+                settings.setLabelEnumPath(choices.enumPath)
+                choices.enumPathDecided = true
             }
-            val enumFile = enumPath.takeIf { it.isNotBlank() }?.let { root.resolve(it).normalize() }
+            val enumFile = choices.enumPath.takeIf { it.isNotBlank() }?.let { root.resolve(it).normalize() }
             var reviewedEnum: TemplateEnumReview? = null
             if (enumFile != null) {
                 if (!isPathInsideRoot(root.toString(), enumFile.toString())) { invalidPath(project); return null }
@@ -186,7 +212,7 @@ internal object TemplatePublishFlow {
                         if (!ProgressManager.getInstance().runProcessWithProgressSynchronously({
                             references = scanEnumReferences(root, impact.existingClassName)
                         }, message("labelEnum.rename.title"), true, project)) return null
-                        if (!templateEnumRevisionMatches(enumFile, review.revision)) {
+                        if (!templateEnumRevisionMatches(enumFile, review.revision, review.physicalPath)) {
                             showBlocked(project, TemplatePublishPolicy.Validation.EnumChanged(enumFile))
                             continue
                         }
@@ -195,7 +221,7 @@ internal object TemplatePublishFlow {
                             message("annotation.cancel"), Messages.getWarningIcon())
                         if (answer != Messages.YES) return null
                     }
-                    if (!templateEnumRevisionMatches(enumFile, review.revision)) {
+                    if (!templateEnumRevisionMatches(enumFile, review.revision, review.physicalPath)) {
                         showBlocked(project, TemplatePublishPolicy.Validation.EnumChanged(enumFile))
                         continue
                     }
@@ -203,27 +229,35 @@ internal object TemplatePublishFlow {
                     break
                 }
             }
-            val validation = validateFresh(project, root, targetName, format, confirmed, enumFile, reviewedEnum?.revision) ?: return null
+            val validation = validateFresh(project, root, targetName, choices.format, confirmed, enumFile, reviewedEnum?.revision,
+                reviewedEnum?.physicalPath) ?: return null
             if (validation == TemplatePublishPolicy.Validation.Ready)
-                return TemplatePublishPlan(root, targetName, enumFile?.toString(), format, templatesDirectory,
-                    confirmed.toSet(), reviewedEnum?.revision, reviewedEnum?.className)
+                return TemplatePublishPlan(root, targetName, enumFile?.toString(), choices.format, templatesDirectory,
+                    confirmed.toSet(), reviewedEnum?.revision, reviewedEnum?.className, reviewedEnum?.physicalPath)
             showBlocked(project, validation)
         }
     }
 
     /** Called on the publishing worker immediately before the first write, after all other resource dialogs. */
-    fun validateBeforeWrite(project: Project, plan: TemplatePublishPlan): TemplatePublishPolicy.Validation =
-        plan.validateBeforeWrite({ project.service<OkProjectDataService>().rootPath() }, { probeConfig(project, plan.root) })
+    fun validateBeforeWrite(project: Project, plan: TemplatePublishPlan, positionOutputs: List<Path> = emptyList()): TemplatePublishPolicy.Validation =
+        plan.validateBeforeWrite({ project.service<OkProjectDataService>().rootPath() }, { probeConfig(project, plan.root) }, positionOutputs)
 
     /** Resolve every remaining template decision before a combined publish can write any positions. */
-    fun prepareBeforeWrite(project: Project, initial: TemplatePublishPlan, allowProjectChange: Boolean): TemplatePublishPlan? {
+    fun prepareBeforeWrite(project: Project, initial: TemplatePublishPlan, allowProjectChange: Boolean,
+                           positionOutputs: List<Path> = emptyList()): TemplatePublishPlan? {
         var plan = initial
         while (true) {
             var validation: TemplatePublishPolicy.Validation = TemplatePublishPolicy.Validation.Ready
             if (!ProgressManager.getInstance().runProcessWithProgressSynchronously({
-                validation = validateBeforeWrite(project, plan)
+                validation = validateBeforeWrite(project, plan, positionOutputs)
             }, message("templateAsset.exportProbeConfig"), true, project)) return null
             if (validation == TemplatePublishPolicy.Validation.Ready) return plan
+            if (validation is TemplatePublishPolicy.Validation.PositionSplitConflict ||
+                validation == TemplatePublishPolicy.Validation.PositionConfigUnavailable ||
+                validation is TemplatePublishPolicy.Validation.InvalidPositionPath) {
+                showBlocked(project, validation)
+                return null
+            }
             plan = resumeAfterValidation(project, plan, validation, allowProjectChange) ?: return null
         }
     }
@@ -261,14 +295,15 @@ internal object TemplatePublishFlow {
 
     private fun validateFresh(project: Project, root: Path, targetName: String, format: TemplateExportFormat,
                               confirmed: MutableSet<TemplatePublishPolicy.PackedWarning>, enumFile: Path? = null,
-                              expectedEnumRevision: TemplateFileRevision? = null): TemplatePublishPolicy.Validation? {
+                              expectedEnumRevision: TemplateFileRevision? = null,
+                              enumPhysicalPath: Path? = null): TemplatePublishPolicy.Validation? {
         while (true) {
             var validation: TemplatePublishPolicy.Validation = TemplatePublishPolicy.Validation.Ready
             if (!ProgressManager.getInstance().runProcessWithProgressSynchronously({
                 validation = TemplatePublishPolicy.validate(root, targetName, format, probeConfig(project, root), confirmed, enumFile)
                 if (enumFile != null && expectedEnumRevision != null &&
                     (validation == TemplatePublishPolicy.Validation.Ready || validation is TemplatePublishPolicy.Validation.ConfirmPacked) &&
-                    !templateEnumRevisionMatches(enumFile, expectedEnumRevision)) validation = TemplatePublishPolicy.Validation.EnumChanged(enumFile)
+                    !templateEnumRevisionMatches(enumFile, expectedEnumRevision, enumPhysicalPath)) validation = TemplatePublishPolicy.Validation.EnumChanged(enumFile)
             }, message("templateAsset.exportProbeConfig"), true, project)) return null
             val checked = validation
             if (checked !is TemplatePublishPolicy.Validation.ConfirmPacked) return checked
@@ -316,9 +351,17 @@ internal object TemplatePublishFlow {
                 message("templateAsset.exportOptionsChanged"), publishTitle())
             is TemplatePublishPolicy.Validation.EnumSplitConflict -> Messages.showWarningDialog(project,
                 message("templateAsset.exportEnumSplitConflict", validation.folder), publishTitle())
+            TemplatePublishPolicy.Validation.EnumConfigUnavailable -> Messages.showWarningDialog(project,
+                message("templateAsset.exportEnumProbeFailed"), publishTitle())
             is TemplatePublishPolicy.Validation.EnumChanged -> Messages.showWarningDialog(project,
                 message("templateAsset.exportEnumChanged", validation.file), publishTitle())
             is TemplatePublishPolicy.Validation.InvalidEnumPath -> invalidPath(project)
+            is TemplatePublishPolicy.Validation.PositionSplitConflict -> Messages.showWarningDialog(project,
+                message("templateAsset.exportPositionSplitConflict", validation.folder), publishTitle())
+            TemplatePublishPolicy.Validation.PositionConfigUnavailable -> Messages.showWarningDialog(project,
+                message("templateAsset.exportPositionProbeFailed"), publishTitle())
+            is TemplatePublishPolicy.Validation.InvalidPositionPath -> Messages.showErrorDialog(project,
+                AnnotationUiBundle.message("position.failed", "${validation.file}: ${validation.reason}"), publishTitle())
             else -> Unit
         }
     }

@@ -40,7 +40,7 @@ jobs:
         with:
           repository: AliceJump/ok-script-toolkit
           # Pin the exact shared core used by this plugin revision.
-          ref: 0628fa168c9494c498b7ebb7a9a2bb25874fa7f2
+          ref: 73c4ada2df3f2a6e1d4fad10167a17ed647f6cce
           path: parent-source
       - uses: actions/setup-java@v5
         with:

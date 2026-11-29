@@ -13,6 +13,8 @@ import com.alicejump.okscripttoolkit.core.ResourceAuthoring
 import com.alicejump.okscripttoolkit.core.ScreenshotCapture
 import com.alicejump.okscripttoolkit.core.TemplateAssetDataService
 import com.alicejump.okscripttoolkit.core.TemplateEnumRevisionChangedException
+import com.alicejump.okscripttoolkit.core.TemplateExportReservation
+import com.alicejump.okscripttoolkit.core.TemplateExportRolledBackException
 import com.alicejump.okscripttoolkit.core.TemplateImage
 import com.alicejump.okscripttoolkit.core.TemplatePublishPolicy
 import com.alicejump.okscripttoolkit.core.deleteAnnotationImage
@@ -75,6 +77,29 @@ internal fun publishAvailability(templateAnnotations: Int, rectAnnotations: Int,
     point = pointAnnotations > 0,
 )
 
+/** A completed rollback may retain external files; report those paths before any independent retry. */
+internal fun handleTemplatePublishFailure(error: Throwable, positionsPublished: Boolean,
+                                         reportRetained: (String) -> Unit,
+                                         showBlocked: (TemplatePublishPolicy.Validation) -> Unit,
+                                         retry: (TemplatePublishPolicy.Validation) -> Unit,
+                                         positionsOnly: () -> Unit): Boolean {
+    val validation = when (error) {
+        is TemplatePublishValidationException -> error.validation
+        is TemplateEnumRevisionChangedException -> TemplatePublishPolicy.Validation.EnumChanged(error.file)
+        is TemplateExportRolledBackException -> {
+            val cause = error.cause as? TemplateEnumRevisionChangedException ?: return false
+            reportRetained(error.message ?: error.toString())
+            TemplatePublishPolicy.Validation.EnumChanged(cause.file)
+        }
+        else -> return false
+    }
+    if (positionsPublished) {
+        showBlocked(validation)
+        positionsOnly()
+    } else retry(validation)
+    return true
+}
+
 private class PublishSelectionDialog(
     project: Project,
     private val availability: PublishAvailability,
@@ -110,31 +135,47 @@ private object UnifiedPublishController {
         val dialog = PublishSelectionDialog(project, availability)
         if (!dialog.showAndGet()) return
         val selection = dialog.selection()
-        publishSelectedResources(selection.template, selection.hasPositions,
-            { TemplatePublishFlow.configure(project) },
-            { PositionPublishFlow.configure(project, selection.rect, selection.point) },
-            { plan, beforeWrite -> PositionPublishFlow.publish(project, selection.rect, selection.point, plan, beforeWrite) },
-            { publishTemplate(project, it, selection.hasPositions, onComplete) }, onComplete,
-            preparePlans = { plans ->
-                fun current() = plans.positions == null || publishRootsMatch(selectedRoot,
-                    project.service<OkProjectDataService>().rootPath(), plans.template?.root, plans.positions.root)
-                if (!current()) {
-                    TemplatePublishFlow.showProjectChanged(project)
-                    null
-                } else {
-                    val template = plans.template?.let {
-                        TemplatePublishFlow.prepareBeforeWrite(project, it, allowProjectChange = plans.positions == null)
-                    }
-                    when {
-                        plans.template != null && template == null -> null
-                        !current() || (plans.positions != null && template != null && template.reuseFor(selectedRoot) == null) -> {
-                            TemplatePublishFlow.showProjectChanged(project)
-                            null
+        val reservations = TemplatePublishReservationHolder()
+        try {
+            publishSelectedResources(selection.template, selection.hasPositions,
+                { TemplatePublishFlow.configure(project) },
+                { PositionPublishFlow.configure(project, selection.rect, selection.point) },
+                { plan, beforeWrite -> PositionPublishFlow.publish(project, selection.rect, selection.point, plan, beforeWrite) },
+                {
+                    val reservation = reservations.take()
+                    try { publishTemplate(project, it, selection.hasPositions, onComplete, reservation) }
+                    catch (error: Throwable) { reservation?.close(); throw error }
+                }, onComplete,
+                preparePlans = { plans ->
+                    fun current() = plans.positions == null || publishRootsMatch(selectedRoot,
+                        project.service<OkProjectDataService>().rootPath(), plans.template?.root, plans.positions.root)
+                    if (!current()) {
+                        TemplatePublishFlow.showProjectChanged(project)
+                        null
+                    } else {
+                        val template = plans.template?.let {
+                            TemplatePublishFlow.prepareBeforeWrite(project, it, allowProjectChange = plans.positions == null,
+                                positionOutputs = plans.positions?.outputFiles().orEmpty())
                         }
-                        else -> ResourcePublishPlans(template, plans.positions)
+                        when {
+                            plans.template != null && template == null -> null
+                            !current() || (plans.positions != null && template != null && template.reuseFor(selectedRoot) == null) -> {
+                                TemplatePublishFlow.showProjectChanged(project)
+                                null
+                            }
+                            else -> {
+                                try {
+                                    if (template != null && plans.positions != null) reservations.reserve(template)
+                                    ResourcePublishPlans(template, plans.positions)
+                                } catch (error: Exception) {
+                                    notify(project, error.message ?: error.toString(), NotificationType.ERROR)
+                                    null
+                                }
+                            }
+                        }
                     }
-                }
-            })
+                })
+        } finally { reservations.close() }
     }
 
     private fun availability(project: Project): PublishAvailability {
@@ -158,7 +199,8 @@ private object UnifiedPublishController {
         )
     }
 
-    private fun publishTemplate(project: Project, template: TemplatePublishPlan, positionsPublished: Boolean, onComplete: () -> Unit) {
+    private fun publishTemplate(project: Project, template: TemplatePublishPlan, positionsPublished: Boolean, onComplete: () -> Unit,
+                                reservation: TemplateExportReservation? = null) {
         ProgressManager.getInstance().run(object : Task.Backgroundable(project, publishingMessage("publish.templateProgress"), true) {
             private var validation: TemplatePublishPolicy.Validation = TemplatePublishPolicy.Validation.Ready
 
@@ -196,7 +238,7 @@ private object UnifiedPublishController {
                         TemplatePublishFlow.requireBeforeCommit(project, template)
                         if (template.reuseFor(project.service<OkProjectDataService>().rootPath()) == null) indicator.cancel()
                         indicator.checkCanceled()
-                    }) { done, total ->
+                    }, reservation = reservation) { done, total ->
                     if (template.reuseFor(project.service<OkProjectDataService>().rootPath()) == null) indicator.cancel()
                     indicator.checkCanceled()
                     indicator.fraction = if (total > 0) done.toDouble() / total else 0.0
@@ -221,14 +263,9 @@ private object UnifiedPublishController {
                     onComplete()
                     return
                 }
-                if (error is TemplatePublishValidationException) {
-                    resumeOrStop(error.validation)
-                    return
-                }
-                if (error is TemplateEnumRevisionChangedException) {
-                    resumeOrStop(TemplatePublishPolicy.Validation.EnumChanged(error.file))
-                    return
-                }
+                if (handleTemplatePublishFailure(error, positionsPublished,
+                        { notify(project, it, NotificationType.WARNING) },
+                        { TemplatePublishFlow.showBlocked(project, it) }, ::resumeOrStop, ::positionsOnly)) return
                 notify(project, publishingMessage("publish.templateFailed", error.message ?: error), NotificationType.ERROR)
                 if (positionsPublished) positionsOnly()
             }
@@ -236,6 +273,7 @@ private object UnifiedPublishController {
             override fun onCancel() {
                 if (positionsPublished) positionsOnly()
             }
+            override fun onFinished() { reservation?.close() }
         })
     }
 }

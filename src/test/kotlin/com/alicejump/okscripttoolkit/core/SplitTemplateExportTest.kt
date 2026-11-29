@@ -4,13 +4,20 @@ import com.alicejump.okscripttoolkit.TestTmp
 import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import com.intellij.openapi.project.Project
 import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.lang.reflect.Proxy
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.FileSystemException
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.CRC32
+import java.util.zip.DeflaterOutputStream
 import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -22,6 +29,16 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class SplitTemplateExportTest {
+    private fun symbolicLink(link: Path, target: Path): Path = try { Files.createSymbolicLink(link, target) }
+    catch (error: UnsupportedOperationException) { assumeTrue(false, "symbolic links are not supported: $error"); throw error }
+    catch (error: FileSystemException) {
+        val reason = error.reason.orEmpty().lowercase()
+        if (reason.contains("not supported") || (System.getProperty("os.name").startsWith("Windows") && reason.contains("privilege"))) {
+            assumeTrue(false, "symbolic links are unavailable: $error")
+        }
+        throw error
+    }
+
     private data class Fixture(val root: Path, val source: Path, val assets: Path, val data: CocoData, val image: BufferedImage)
 
     private fun fixture(): Fixture {
@@ -35,6 +52,124 @@ class SplitTemplateExportTest {
             mutableListOf(CocoCategory(1, "保存_1920x1080_按钮")))
         Files.writeString(source.resolve("coco_annotations.json"), CocoAnnotationData.serializeCoco(data).toPrettyString())
         return Fixture(root, source, root.resolve("assets"), data, image)
+    }
+
+    private fun pngChunk(type: String, content: ByteArray): ByteArray = ByteArrayOutputStream().use { bytes ->
+        val body = type.toByteArray(Charsets.US_ASCII) + content
+        val checksum = CRC32().also { it.update(body) }
+        DataOutputStream(bytes).use { output ->
+            output.writeInt(content.size)
+            output.write(body)
+            output.writeInt(checksum.value.toInt())
+        }
+        bytes.toByteArray()
+    }
+
+    private fun samplePng(color: Int, depth: Int, pixels: List<IntArray>, transparent: IntArray? = null, palette: IntArray? = null): ByteArray {
+        val header = ByteArrayOutputStream().use { bytes ->
+            DataOutputStream(bytes).use { output ->
+                output.writeInt(pixels.size); output.writeInt(1)
+                output.write(byteArrayOf(depth.toByte(), color.toByte(), 0, 0, 0))
+            }
+            bytes.toByteArray()
+        }
+        val compressed = ByteArrayOutputStream().use { bytes ->
+            DataOutputStream(DeflaterOutputStream(bytes)).use { output ->
+                output.writeByte(0)
+                for (pixel in pixels) for (sample in pixel) {
+                    if (depth == 16) output.writeShort(sample) else output.writeByte(sample)
+                }
+            }
+            bytes.toByteArray()
+        }
+        val transparency = transparent?.let { samples ->
+            ByteArrayOutputStream().use { bytes ->
+                DataOutputStream(bytes).use { output ->
+                    for (sample in samples) if (color == 3) output.writeByte(sample) else output.writeShort(sample)
+                }
+                pngChunk("tRNS", bytes.toByteArray())
+            }
+        } ?: byteArrayOf()
+        return byteArrayOf(137.toByte(), 80, 78, 71, 13, 10, 26, 10) + pngChunk("IHDR", header) +
+            (palette?.let { pngChunk("PLTE", it.map(Int::toByte).toByteArray()) } ?: byteArrayOf()) +
+            transparency + pngChunk("IDAT", compressed) + pngChunk("IEND", byteArrayOf())
+    }
+
+    @Test
+    fun `split RGB pixels match cv2 for grayscale sixteen-bit and transparent PNG sources`() {
+        data class Sample(val name: String, val color: Int, val depth: Int, val pixels: List<IntArray>, val expected: List<Int>,
+            val transparent: IntArray? = null, val palette: IntArray? = null)
+        val gray8 = listOf(0, 1, 16, 64, 128, 192, 255)
+        val gray16 = listOf(0, 128, 129, 255, 256, 4096, 16384, 32768, 49152, 65535)
+        val rgb8 = listOf(intArrayOf(12, 34, 56), intArrayOf(64, 128, 192), intArrayOf(255, 1, 129))
+        val rgb16 = listOf(intArrayOf(129, 255, 32768), intArrayOf(4096, 16384, 49152), intArrayOf(65535, 256, 128))
+        val expectedRgb8 = listOf(0x0c2238, 0x4080c0, 0xff0181)
+        val expectedRgb16 = listOf(0x000080, 0x1040c0, 0xff0100)
+        // Expected channel values were independently checked with cv2.imread(IMREAD_COLOR).
+        val samples = listOf(
+            Sample("gray8", 0, 8, gray8.map { intArrayOf(it) }, listOf(0, 0x010101, 0x101010, 0x404040, 0x808080, 0xc0c0c0, 0xffffff)),
+            Sample("gray16", 0, 16, gray16.map { intArrayOf(it) }, listOf(0, 0, 0, 0, 0x010101, 0x101010, 0x404040, 0x808080, 0xc0c0c0, 0xffffff)),
+            Sample("rgb16", 2, 16, rgb16, expectedRgb16),
+            Sample("rgb8_trns", 2, 8, rgb8, expectedRgb8, rgb8.first()),
+            Sample("rgb16_trns", 2, 16, rgb16, expectedRgb16, rgb16.first()),
+            Sample("gray8_trns", 0, 8, listOf(intArrayOf(64), intArrayOf(128), intArrayOf(192)),
+                listOf(0x404040, 0x808080, 0xc0c0c0), intArrayOf(64)),
+            Sample("gray16_trns", 0, 16, listOf(intArrayOf(16384), intArrayOf(129), intArrayOf(49152)),
+                listOf(0x404040, 0, 0xc0c0c0), intArrayOf(16384)),
+            Sample("palette_trns", 3, 8, listOf(intArrayOf(0), intArrayOf(1), intArrayOf(2)), expectedRgb8,
+                intArrayOf(0, 127, 255), rgb8.flatMap { it.toList() }.toIntArray()),
+            Sample("rgba16", 6, 16, rgb16.mapIndexed { index, values -> values + intArrayOf(listOf(0, 32768, 65535)[index]) }, expectedRgb16),
+        )
+        for (sample in samples) {
+            val f = fixture()
+            Files.write(f.source.resolve("source.png"), samplePng(sample.color, sample.depth, sample.pixels, sample.transparent, sample.palette))
+            f.data.categories[0] = CocoCategory(1, sample.name)
+            f.data.annotations[0] = CocoAnnotation(1, 1, 1, intArrayOf(0, 0, sample.pixels.size, 1), sample.pixels.size)
+            SplitTemplateExport.export(f.data, f.source, f.assets)
+            val output = f.assets.resolve("templates/${sample.name}_${sample.pixels.size}x1_0_0.png")
+            val crop = ImageIO.read(output.toFile())
+            assertEquals(sample.expected, (0 until crop.width).map { crop.getRGB(it, 0) and 0xffffff }, sample.name)
+        }
+    }
+
+    @Test
+    fun `damaged source pixels cannot be republished or replace old Split output and enum`() {
+        for (fault in listOf("crc", "zlib", "trailer")) {
+            val f = fixture()
+            val source = f.source.resolve("source.png")
+            val valid = Files.readAllBytes(source)
+            val idat = valid.indices.first { index -> index + 4 <= valid.size &&
+                valid.copyOfRange(index, index + 4).contentEquals("IDAT".toByteArray()) }
+            val length = ByteBuffer.wrap(valid, idat - 4, 4).int
+            val payload = valid.copyOfRange(idat + 4, idat + 4 + length)
+            val damaged = when (fault) {
+                "crc" -> valid.copyOf().also { it[idat + 4 + length] = (it[idat + 4 + length].toInt() xor 1).toByte() }
+                else -> valid.copyOfRange(0, idat - 4) + pngChunk("IDAT",
+                    if (fault == "trailer") payload.copyOf(payload.size - 4) else payload.also { it[0] = 0 }) +
+                    valid.copyOfRange(idat + 8 + length, valid.size)
+            }
+            Files.write(source, damaged)
+            val output = Files.createDirectories(f.assets.resolve("templates"))
+            val old = Files.writeString(output.resolve("old_12x10_0_0.png"), "old crop")
+            val enum = Files.writeString(f.assets.resolve("Labels.py"), "old enum")
+            var enumWritten = false
+            var committing = false
+            val error = assertFailsWith<IllegalArgumentException>(fault) {
+                SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enum,
+                    writeEnum = { _, _ -> enumWritten = true }, expectedEnumRevision = readTemplateFileRevision(enum),
+                    beforeCommit = { committing = true })
+            }
+            assertTrue(error.message.orEmpty().contains("source.png"), fault)
+            assertFalse(enumWritten, fault)
+            assertFalse(committing, fault)
+            assertEquals("old crop", Files.readString(old), fault)
+            assertEquals("old enum", Files.readString(enum), fault)
+            assertEquals(listOf(old), Files.list(output).use { it.toList() }, fault)
+            assertContentEquals(damaged, Files.readAllBytes(source), fault)
+            Files.write(source, valid)
+            SplitTemplateExport.export(f.data, f.source, f.assets)
+            assertFalse(Files.exists(old), "a rejected source releases the publication lock")
+        }
     }
 
     @Test
@@ -326,6 +461,13 @@ class SplitTemplateExportTest {
             }
             assertEquals(if (race == "permission" || race == "unstable") 1 else 2, reads)
         }
+        Files.deleteIfExists(file)
+        Files.writeString(file, "approved enum")
+        val expected = readTemplateFileRevision(file)
+        Files.delete(file)
+        Files.createDirectory(file)
+        assertFailsWith<TemplateEnumRevisionChangedException> { requireEnumRevision(file, expected) }
+        assertFailsWith<TemplateFileNotRegularException> { readTemplateFileSnapshot(file) }
     }
 
     @Test
@@ -346,7 +488,7 @@ class SplitTemplateExportTest {
 
     @Test
     fun `rollback leaves known special entries in place and reports captured directories without overwriting public replacements`() {
-        for (race in listOf("directory", "symlink", "captured-directory", "captured-with-public")) {
+        for (race in listOf("directory", "captured-directory", "captured-with-public")) {
             val f = fixture()
             val destination = Files.writeString(f.root.resolve("Labels.py"), "original")
             val staged = Files.writeString(f.root.resolve("new.py"), "generated")
@@ -357,8 +499,7 @@ class SplitTemplateExportTest {
             commitTemplateFile(move, workspace)
             fun replace() {
                 Files.delete(destination)
-                if (race == "symlink") Files.createSymbolicLink(destination, staged)
-                else Files.writeString(Files.createDirectory(destination).resolve("keep"), "external directory")
+                Files.writeString(Files.createDirectory(destination).resolve("keep"), "external directory")
             }
             var captured: Path? = null
             val failure = if (race.startsWith("captured")) {
@@ -385,10 +526,32 @@ class SplitTemplateExportTest {
                 else assertFalse(Files.exists(destination))
             } else {
                 assertTrue(failure === changed)
-                if (race == "symlink") assertTrue(Files.isSymbolicLink(destination))
-                else assertEquals("external directory", Files.readString(destination.resolve("keep")))
+                assertEquals("external directory", Files.readString(destination.resolve("keep")))
             }
         }
+    }
+
+    @Test
+    fun `rollback leaves a known symbolic link in place`() {
+        val f = fixture()
+        val destination = Files.writeString(f.root.resolve("Labels.py"), "original")
+        val staged = Files.writeString(f.root.resolve("new.py"), "generated")
+        // Probe only this link-specific case; directory races above must always execute.
+        val probe = symbolicLink(f.root.resolve("link-probe"), staged)
+        Files.delete(probe)
+        val backup = f.root.resolve("old.py")
+        val workspace = prepareTemplateFileWorkspace(f.root)
+        val changed = IllegalStateException("changed during rollback")
+        val move = TemplateFileMove(destination, staged, backup, readTemplateFileRevision(destination), { changed })
+        commitTemplateFile(move, workspace)
+        Files.delete(destination)
+        symbolicLink(destination, staged)
+        assertTrue(assertFailsWith<IllegalStateException> {
+            rollbackTemplateFile(move, workspace, moveEntry = { _, _ -> error("a known link must not move") })
+        } === changed)
+        assertTrue(Files.isSymbolicLink(destination))
+        assertEquals(staged, Files.readSymbolicLink(destination))
+        assertEquals("original", Files.readString(backup))
     }
 
     @Test
@@ -489,9 +652,9 @@ class SplitTemplateExportTest {
             if (fail) assertTrue(assertFailsWith<TemplateExportRolledBackException>(block = publish).cause === commitFailure)
             else publish()
             val expected = if (fail) oldFile else newFile
-            assertEquals(listOf(expected), Files.list(output).use { entries -> entries.filter { !it.fileName.toString().startsWith(".ok-toolkit-") }.toList() })
+            assertEquals(listOf(expected.fileName.toString()), Files.list(output).use { entries -> entries.filter { !it.fileName.toString().startsWith(".ok-toolkit-") }.map { it.fileName.toString() }.toList() })
             assertContentEquals(original, Files.readAllBytes(expected))
-            if (!fail) assertEquals(listOf(newFile), Files.list(output).use { it.toList() })
+            if (!fail) assertEquals(listOf(newFile.fileName.toString()), Files.list(output).use { entries -> entries.map { it.fileName.toString() }.toList() })
         }
     }
 
@@ -670,15 +833,86 @@ class SplitTemplateExportTest {
         val stale = Files.writeString(output.resolve("stale_12x10_0_0.png"), "stale crop")
         val enum = Files.writeString(f.assets.resolve("Labels.py"), "original enum")
         f.data.categories[0] = CocoCategory(1, "replacement")
-        assertFailsWith<java.io.IOException> {
+        val replacement = output.resolve("replacement_12x10_2_3.png")
+        val rejected = IllegalStateException("injected enum commit failure")
+        var reachedCommit = false
+        val failure = assertFailsWith<TemplateExportRolledBackException> {
             SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enum,
-                writeEnum = { file, _ -> Files.createDirectory(file) })
+                writeEnum = { file, _ -> Files.writeString(file, "generated enum"); Unit },
+                expectedEnumRevision = readTemplateFileRevision(enum),
+                fileOperations = SplitTemplateFileOperations(commit = { move, workspace ->
+                    if (move.destination == enum) {
+                        assertTrue(Files.isRegularFile(replacement), "new PNG must be installed before the fault")
+                        assertFalse(Files.exists(crop), "old crop must already be captured")
+                        assertFalse(Files.exists(stale), "stale crop must already be captured")
+                        reachedCommit = true
+                        throw rejected
+                    }
+                    commitTemplateFile(move, workspace)
+                }))
         }
+        assertTrue(reachedCommit)
+        assertTrue(failure.cause === rejected)
         assertContentEquals(originalCrop, Files.readAllBytes(crop))
         assertEquals("stale crop", Files.readString(stale))
         assertEquals("original enum", Files.readString(enum))
-        assertEquals(setOf(crop, stale), Files.list(output).use { it.toList().toSet() })
-        assertFalse(Files.list(f.assets).use { entries -> entries.anyMatch { it.fileName.toString().startsWith(".ok-toolkit-") } })
+        assertEquals(setOf(crop.fileName.toString(), stale.fileName.toString()), Files.list(output).use { entries ->
+            entries.filter { !it.fileName.toString().startsWith(".ok-toolkit-") }.map { it.fileName.toString() }.toList().toSet()
+        })
+        assertTrue(failure.captures.any { it.file == replacement && Files.isRegularFile(it.captured) })
+        assertFalse(Files.exists(replacement))
+    }
+
+    @Test
+    fun `an explicit reservation spans threads and both formats until its owner closes it`() {
+        val f = fixture()
+        val enumFile = f.root.resolve("Labels.py")
+        val reservation = TemplateExportLocks.reserve(f.assets, enumFile, listOf(f.assets.resolve("templates")))
+        val project = Proxy.newProxyInstance(Project::class.java.classLoader, arrayOf(Project::class.java)) { _, _, _ -> null } as Project
+        val service = TemplateAssetDataService(project).also { it.load(f.root.toString(), "ok_templates") }
+        try {
+            for (format in TemplateExportFormat.entries) {
+                val busy = assertFailsWith<IllegalStateException> {
+                    service.saveToAssets(f.assets.toString(), true, enumFile.toString(), format) { _, _ -> error("must not render") }
+                }
+                assertTrue(reservation.keys.any { busy.message == OkScriptToolkitBundle.message("templateAsset.exportBusy", it) })
+                CompletableFuture.runAsync {
+                    service.saveToAssets(f.assets.toString(), true, enumFile.toString(), format,
+                        expectedEnumRevision = readTemplateFileRevision(enumFile), enumClassName = "ApprovedLabels", reservation = reservation) { _, _ -> }
+                }.get(10, TimeUnit.SECONDS)
+                assertFailsWith<IllegalStateException> { TemplateExportLocks.reserve(f.assets, enumFile) }
+            }
+            val rejected = assertFailsWith<IllegalStateException> {
+                TemplateExportLocks.withResources(f.root.resolve("unreserved"), reservation = reservation) { error("wrong target must not run") }
+            }
+            assertEquals(OkScriptToolkitBundle.message("templateAsset.exportOptionsChanged"), rejected.message)
+            TemplateExportLocks.withResources(f.root.resolve("unreserved")) { Unit }
+        } finally { reservation.close(); reservation.close() }
+        assertEquals(OkScriptToolkitBundle.message("templateAsset.exportOptionsChanged"), assertFailsWith<IllegalStateException> {
+            TemplateExportLocks.withResources(f.assets, reservation = reservation) { error("closed owner must not run") }
+        }.message)
+        TemplateExportLocks.withResources(f.assets, enumFile) { Unit }
+    }
+
+    @Test
+    fun `closing a borrowed reservation cannot unlock an active failed export`() {
+        val f = fixture()
+        val reservation = TemplateExportLocks.reserve(f.assets, additionalResources = listOf(f.assets.resolve("templates")))
+        val rejected = IllegalStateException("injected final validation failure")
+        val result = CompletableFuture.supplyAsync {
+            runCatching {
+                SplitTemplateExport.export(f.data, f.source, f.assets, expectedEnumRevision = null, reservation = reservation,
+                    beforeCommit = {
+                        reservation.close()
+                        val busy = assertFailsWith<IllegalStateException> { TemplateExportLocks.reserve(f.assets) }
+                        assertEquals(OkScriptToolkitBundle.message("templateAsset.exportBusy", resolveTemplatePhysicalPath(f.assets)), busy.message)
+                        throw rejected
+                    })
+            }.exceptionOrNull()
+        }.get(10, TimeUnit.SECONDS)
+        assertTrue(result === rejected)
+        TemplateExportLocks.withResources(f.assets) { Unit }
+        assertFalse(Files.list(f.assets.resolve("templates")).use { it.findAny().isPresent })
     }
 
     @Test

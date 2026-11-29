@@ -81,6 +81,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         expectedEnumRevision: TemplateFileRevision?,
         enumClassName: String? = null,
         beforeCommit: () -> Unit = {},
+        reservation: TemplateExportReservation? = null,
         onProgress: (Int, Int) -> Unit,
     ) {
         check(readErrors.isEmpty()) { OkScriptToolkitBundle.message("templateAsset.sourceInvalid") }
@@ -113,6 +114,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
                     { staged, labels -> generateLabelEnum(staged.toString(), labels, enumFile!!, enumClassName) },
                     expectedEnumRevision = expectedEnumRevision,
                     beforeCommit = beforeCommit,
+                    reservation = reservation,
                     onProgress = onProgress,
                 )
             } catch (published: PublishedTemplateBackupsChangedException) {
@@ -123,7 +125,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             return
         }
 
-        TemplateExportLocks.withResources(Paths.get(targetFolder), enumFile?.let(Paths::get)) {
+        TemplateExportLocks.withResources(Paths.get(targetFolder), enumFile?.let(Paths::get), reservation = reservation) {
             val enumTarget = enumFile?.let(Paths::get)
             val originalEnumRevision = enumTarget?.let { expectedEnumRevision ?: readTemplateFileRevision(it) }
             if (enumTarget != null && originalEnumRevision != null) requireEnumRevision(enumTarget, originalEnumRevision)
@@ -132,17 +134,21 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
     }
 
     private fun savePackedToAssets(targetFolder: String, enumFile: String?, originalEnumRevision: TemplateFileRevision?, enumClassName: String?, beforeCommit: () -> Unit, onProgress: (Int, Int) -> Unit) {
-        val targetImagesDir = Paths.get(targetFolder, "images")
-        val enumTarget = enumFile?.let { Paths.get(it) }
+        val requestedTarget = Paths.get(targetFolder)
+        val requestedImages = requestedTarget.resolve("images")
+        val requestedEnum = enumFile?.let(Paths::get)
+        val targetDir = resolveTemplatePhysicalPath(requestedTarget)
+        val targetImagesDir = targetDir.resolve("images")
+        val enumTarget = requestedEnum?.let(::resolveTemplatePhysicalPath)
         val physicalImages = resolveTemplatePhysicalPath(targetImagesDir)
-        val enumRelativeInImages = enumTarget?.let(::resolveTemplatePhysicalPath)
+        val enumRelativeInImages = enumTarget
             ?.takeIf { it != physicalImages && it.startsWith(physicalImages) }?.let(physicalImages::relativize)
         val enumInImages = enumRelativeInImages != null
         fun requireMovableImages() {
             require(!enumInImages || !templateDirectoryIsLink(targetImagesDir)) {
                 OkScriptToolkitBundle.message("templateAsset.exportLinkedImagesEnum", targetImagesDir)
             }
-            val movingLink = enumTarget?.let { templatePathLinkInside(it, physicalImages) }
+            val movingLink = requestedEnum?.let { templatePathLinkInside(it, physicalImages) }
             require(movingLink == null) { OkScriptToolkitBundle.message("templateAsset.exportEnumInternalLink", movingLink!!) }
         }
         requireMovableImages()
@@ -228,7 +234,6 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         }
 
         // 图片与 COCO 写进目标目录内；枚举稍后在其目标目录所在卷单独暂存。
-        val targetDir = Paths.get(targetFolder)
         Files.createDirectories(targetDir)
         val stagingRoot = Files.createTempDirectory(targetDir, ".ok-toolkit-export-")
         val stagedImagesDir = stagingRoot.resolve("images")
@@ -335,6 +340,10 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             Files.createDirectories(move.backup.parent)
         }
         beforeCommit()
+        check(resolveTemplatePhysicalPath(requestedTarget) == targetDir && resolveTemplatePhysicalPath(requestedImages) == physicalImages) {
+            OkScriptToolkitBundle.message("templateAsset.exportOptionsChanged")
+        }
+        if (requestedEnum != null && resolveTemplatePhysicalPath(requestedEnum) != enumTarget) throw TemplateEnumRevisionChangedException(requestedEnum)
         requireMovableImages()
         if (enumTarget != null && originalEnumRevision != null) {
             requireTemplateFileMetadata(enumTarget, originalEnumRevision) { TemplateEnumRevisionChangedException(enumTarget) }

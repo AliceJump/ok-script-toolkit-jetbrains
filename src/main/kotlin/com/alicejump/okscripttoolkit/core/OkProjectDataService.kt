@@ -40,11 +40,10 @@ internal class ConfigProbeQueue {
     @Synchronized
     fun request(root: String, force: Boolean, resolvedRoot: String?): Boolean {
         latestRoot = root
-        if (runningRoot != null) {
-            if (force) forcedRoots.add(root)
-            return false
-        }
-        if (!force && resolvedRoot == root) return false
+        if (force) forcedRoots.add(root)
+        if (runningRoot != null) return false
+        if (root !in forcedRoots && resolvedRoot == root) return false
+        forcedRoots.remove(root)
         runningRoot = root
         return true
     }
@@ -53,7 +52,9 @@ internal class ConfigProbeQueue {
     fun finish(root: String): String? {
         check(runningRoot == root)
         val next = latestRoot?.takeIf { it != root || it in forcedRoots }
-        forcedRoots.clear()
+        // A different latest root must not consume a pending invalidation for this one.
+        // Its next request must bypass the cached result even after this queue becomes idle.
+        if (next != null) forcedRoots.remove(next)
         runningRoot = next
         return next
     }
