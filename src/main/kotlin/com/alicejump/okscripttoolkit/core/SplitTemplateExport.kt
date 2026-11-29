@@ -12,6 +12,14 @@ import javax.imageio.ImageIO
 
 enum class TemplateExportFormat { PACKED, SPLIT }
 
+/** Per-export operations keep fault injection local while exercising the complete export transaction. */
+internal data class SplitTemplateFileOperations(
+    val commit: (TemplateFileMove, Path) -> Unit = { move, workspace -> commitTemplateFile(move, workspace) },
+    val rollback: (TemplateFileMove, Path) -> TemplateRollbackCapture? = { move, workspace -> rollbackTemplateFile(move, workspace) },
+    val readExistingRevision: (Path) -> TemplateFileRevision = ::readTemplateFileRevision,
+    val sameExistingFile: (Path, Path) -> Boolean = Files::isSameFile,
+)
+
 /** Both formats share the same destination and optional enum, so only one may publish at a time. */
 internal object TemplateExportLocks {
     private val active = mutableSetOf<Path>()
@@ -86,6 +94,20 @@ object SplitTemplateExport {
         expectedEnumRevision: TemplateFileRevision?,
         beforeCommit: () -> Unit = {},
         onProgress: (Int, Int) -> Unit = { _, _ -> },
+    ): Unit = export(data, sourceFolder, targetFolder, sourceText, enumFile, writeEnum, expectedEnumRevision,
+        beforeCommit, onProgress, SplitTemplateFileOperations())
+
+    internal fun export(
+        data: CocoData,
+        sourceFolder: Path,
+        targetFolder: Path,
+        sourceText: String? = null,
+        enumFile: Path? = null,
+        writeEnum: ((Path, List<String>) -> Unit)? = null,
+        expectedEnumRevision: TemplateFileRevision?,
+        beforeCommit: () -> Unit = {},
+        onProgress: (Int, Int) -> Unit = { _, _ -> },
+        fileOperations: SplitTemplateFileOperations,
     ): Unit = TemplateExportLocks.withResources(targetFolder, enumFile, listOf(targetFolder.resolve("templates"))) {
         val source = resolveTemplatePhysicalPath(sourceFolder)
         val output = resolveTemplatePhysicalPath(targetFolder.resolve("templates"))
@@ -180,12 +202,24 @@ object SplitTemplateExport {
             Files.createDirectories(output)
             val changed = { IllegalStateException(message("templateAsset.splitOutputChanged")) }
             val newFiles = seen.values.toSet()
-            for (filename in existing) if (filename !in newFiles) {
-                moves += TemplateFileMove(output.resolve(filename), null, stage.resolve("old").resolve(filename), existingRevisions.getValue(filename), changed)
-            }
+            val replacements = mutableMapOf<String, String>()
             for (filename in newFiles) {
-                moves += TemplateFileMove(output.resolve(filename), rendered.resolve(filename), stage.resolve("old").resolve(filename),
-                    existingRevisions[filename] ?: TemplateFileRevision.Missing, changed)
+                if (filename in existingRevisions) { replacements[filename] = filename; continue }
+                val current = fileOperations.readExistingRevision(output.resolve(filename))
+                if (current !is TemplateFileRevision.Present) continue
+                val original = existing.firstOrNull { old ->
+                    SplitTemplateFormat.caseFold(old) == SplitTemplateFormat.caseFold(filename) &&
+                        fileOperations.sameExistingFile(output.resolve(old), output.resolve(filename))
+                }
+                if (original != null) replacements[original] = filename
+            }
+            for (original in existing) {
+                val replacement = replacements[original]
+                moves += TemplateFileMove(output.resolve(replacement ?: original), replacement?.let(rendered::resolve),
+                    stage.resolve("old").resolve(original), existingRevisions.getValue(original), changed, original = output.resolve(original))
+            }
+            for (filename in newFiles - replacements.values.toSet()) {
+                moves += TemplateFileMove(output.resolve(filename), rendered.resolve(filename), stage.resolve("old").resolve(filename), TemplateFileRevision.Missing, changed)
             }
             if (enumTarget != null && stagedEnum != null) {
                 moves += TemplateFileMove(enumTarget, stagedEnum, enumStage!!.resolve("old").resolve(enumTarget.fileName), originalEnumRevision!!,
@@ -195,26 +229,33 @@ object SplitTemplateExport {
             for (move in moves) workspaces.getOrPut(move.destination.parent) { prepareTemplateFileWorkspace(move.destination.parent) }
             for (move in moves) prepareTemplateFileMove(move, workspaces.getValue(move.destination.parent))
             for (move in moves) if (move.expected != TemplateFileRevision.Missing) {
-                probeTemplateFileRestoration(move.destination, workspaces.getValue(move.destination.parent))
+                probeTemplateFileRestoration(move.original, workspaces.getValue(move.destination.parent))
             }
             beforeCommit()
             // Keep the final callback next to capture. Full content checks still follow each capture.
             require(existingFiles(output) == existing) { message("templateAsset.splitOutputChanged") }
-            for (move in moves) requireTemplateFileMetadata(move.destination, move.expected, move.changed)
+            for (move in moves) requireTemplateFileMetadata(move.original, move.expected, move.changed)
             try {
                 for (move in moves) {
-                    commitTemplateFile(move, workspaces.getValue(move.destination.parent))
+                    fileOperations.commit(move, workspaces.getValue(move.destination.parent))
                 }
                 require(existingFiles(output).toSet() == newFiles) { message("templateAsset.splitOutputChanged") }
             } catch (error: Throwable) {
                 val failures = mutableListOf<Throwable>()
+                val retained = mutableListOf<TemplateRollbackCapture>()
                 for (move in moves.asReversed()) try {
-                    rollbackTemplateFile(move, workspaces.getValue(move.destination.parent))
+                    fileOperations.rollback(move, workspaces.getValue(move.destination.parent))?.let(retained::add)
                 } catch (rollbackError: Throwable) { failures += rollbackError }
                 if (failures.isNotEmpty()) {
                     preserve = true
-                    throw IllegalStateException(message("templateAsset.splitRollbackFailed", (listOfNotNull(stage, enumStage) + workspaces.values).joinToString(", ")), error)
+                    val summary = message("templateAsset.splitRollbackFailed", (listOfNotNull(stage, enumStage) + workspaces.values).joinToString(", "))
+                    val details = (failures.map { it.message ?: it.toString() } + retained.map { "${it.file} → ${it.captured}" }).joinToString("\n")
+                    throw IllegalStateException("$summary\n$details", error)
                         .also { failure -> failures.forEach(failure::addSuppressed) }
+                }
+                if (retained.isNotEmpty()) {
+                    preserve = true
+                    throw TemplateExportRolledBackException(retained, error)
                 }
                 throw error
             }

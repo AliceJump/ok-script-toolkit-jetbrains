@@ -2,9 +2,16 @@ package com.alicejump.okscripttoolkit.core
 
 import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import com.fasterxml.jackson.databind.ObjectMapper
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.zip.CRC32
+import java.util.zip.InflaterInputStream
 import javax.imageio.ImageIO
+import javax.imageio.stream.ImageInputStream
 
 /** Main-project features win over custom scripts; Split wins over COCO within one source. */
 object RuntimeTemplateSources {
@@ -86,15 +93,23 @@ object RuntimeTemplateSources {
 
     private fun readSplitFile(file: Path, sourceRoot: Path): FeatureTemplate {
         val geometry = requireNotNull(SplitTemplateFormat.parse(file.fileName.toString())) { OkScriptToolkitBundle.message("templateAsset.splitInvalidFile", file) }
-        val (width, height) = ImageIO.createImageInputStream(file.toFile()).use { input ->
-            requireNotNull(input) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
-            val readers = ImageIO.getImageReaders(input)
-            require(readers.hasNext()) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
-            val reader = readers.next()
-            try {
-                reader.input = input
-                reader.getWidth(0) to reader.getHeight(0)
-            } finally { reader.dispose() }
+        val (width, height) = try {
+            ImageIO.createImageInputStream(file.toFile()).use { input ->
+                requireNotNull(input) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
+                validatePngStream(input, file)
+                val readers = ImageIO.getImageReaders(input)
+                require(readers.hasNext()) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
+                val reader = readers.next()
+                try {
+                    reader.input = input
+                    // Header dimensions alone also succeed for broken/truncated pixel data.
+                    // Decode before this source is allowed to shadow a working Packed entry.
+                    val image = requireNotNull(reader.read(0)) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
+                    try { image.width to image.height } finally { image.flush() }
+                } finally { reader.dispose() }
+            }
+        } catch (error: IOException) {
+            throw IllegalArgumentException(OkScriptToolkitBundle.message("templateAsset.splitReadImage", file), error)
         }
         require(width > 0 && height > 0 && geometry.x.toLong() + width <= geometry.referenceWidth &&
             geometry.y.toLong() + height <= geometry.referenceHeight) {
@@ -102,6 +117,78 @@ object RuntimeTemplateSources {
         }
         // This bbox is for rendering the cropped file, never for editing the source image.
         return FeatureTemplate(geometry.name, file, intArrayOf(0, 0, width, height), width, height, sourceRoot, geometry)
+    }
+
+    private fun validatePngStream(input: ImageInputStream, file: Path) {
+        val signature = ByteArray(8)
+        input.readFully(signature)
+        if (!signature.contentEquals(byteArrayOf(137.toByte(), 80, 78, 71, 13, 10, 26, 10))) {
+            input.seek(0)
+            return
+        }
+        // ImageIO ignores chunk CRCs and can stop after the final row before
+        // checking the zlib trailer. Validate both before accepting this source.
+        val buffer = ByteArray(64 * 1024)
+        val type = ByteArray(4)
+        val compressed = ByteArrayOutputStream()
+        var expected: Long? = null
+        while (true) {
+            var remaining = input.readUnsignedInt()
+            input.readFully(type)
+            val name = String(type, Charsets.US_ASCII)
+            if (name == "IHDR") require(remaining == 13L && expected == null) {
+                OkScriptToolkitBundle.message("templateAsset.splitReadImage", file)
+            }
+            val checksum = CRC32().also { it.update(type) }
+            while (remaining > 0) {
+                val length = minOf(remaining, buffer.size.toLong()).toInt()
+                input.readFully(buffer, 0, length)
+                checksum.update(buffer, 0, length)
+                if (name == "IHDR") expected = pngScanlineBytes(buffer, file)
+                if (name == "IDAT") compressed.write(buffer, 0, length)
+                remaining -= length
+            }
+            require(input.readUnsignedInt() == checksum.value) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
+            if (name == "IEND") break
+        }
+        val expectedSize = requireNotNull(expected) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
+        var decoded = 0L
+        InflaterInputStream(ByteArrayInputStream(compressed.toByteArray())).use { pixels ->
+            while (true) {
+                val count = pixels.read(buffer)
+                if (count < 0) break
+                require(count.toLong() <= expectedSize - decoded) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
+                decoded += count
+            }
+        }
+        require(decoded == expectedSize) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
+        input.seek(0)
+    }
+
+    private fun pngScanlineBytes(header: ByteArray, file: Path): Long {
+        val width = ByteBuffer.wrap(header, 0, 4).int.toLong()
+        val height = ByteBuffer.wrap(header, 4, 4).int.toLong()
+        val depth = header[8].toInt()
+        val color = header[9].toInt()
+        val channels = mapOf(0 to 1, 2 to 3, 3 to 1, 4 to 2, 6 to 4)[color]
+        val depths = if (color == 0) listOf(1, 2, 4, 8, 16) else if (color == 3) listOf(1, 2, 4, 8) else listOf(8, 16)
+        require(width > 0 && height > 0 && channels != null && depth in depths &&
+            header[10].toInt() == 0 && header[11].toInt() == 0 && header[12].toInt() in 0..1) {
+            OkScriptToolkitBundle.message("templateAsset.splitReadImage", file)
+        }
+        val passes = if (header[12].toInt() == 1) listOf(intArrayOf(0, 0, 8, 8), intArrayOf(4, 0, 8, 8),
+            intArrayOf(0, 4, 4, 8), intArrayOf(2, 0, 4, 4), intArrayOf(0, 2, 2, 4), intArrayOf(1, 0, 2, 2), intArrayOf(0, 1, 1, 2))
+        else listOf(intArrayOf(0, 0, 1, 1))
+        var expected = 0L
+        for ((x, y, stepX, stepY) in passes) {
+            val passWidth = ((width - x + stepX - 1) / stepX).coerceAtLeast(0)
+            val passHeight = ((height - y + stepY - 1) / stepY).coerceAtLeast(0)
+            if (passWidth == 0L || passHeight == 0L) continue
+            val rowBytes = (passWidth * channels * depth + 7) / 8 + 1
+            require(rowBytes <= (Long.MAX_VALUE - expected) / passHeight) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
+            expected += rowBytes * passHeight
+        }
+        return expected
     }
 
     fun loadCoco(file: Path, sourceRoot: Path): Map<String, FeatureTemplate> {

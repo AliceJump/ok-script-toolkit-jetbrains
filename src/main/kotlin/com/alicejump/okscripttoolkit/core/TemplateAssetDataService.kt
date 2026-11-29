@@ -139,9 +139,11 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             ?.takeIf { it != physicalImages && it.startsWith(physicalImages) }?.let(physicalImages::relativize)
         val enumInImages = enumRelativeInImages != null
         fun requireMovableImages() {
-            require(!enumInImages || !Files.isSymbolicLink(targetImagesDir)) {
+            require(!enumInImages || !templateDirectoryIsLink(targetImagesDir)) {
                 OkScriptToolkitBundle.message("templateAsset.exportLinkedImagesEnum", targetImagesDir)
             }
+            val movingLink = enumTarget?.let { templatePathLinkInside(it, physicalImages) }
+            require(movingLink == null) { OkScriptToolkitBundle.message("templateAsset.exportEnumInternalLink", movingLink!!) }
         }
         requireMovableImages()
 
@@ -300,7 +302,6 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             }
             generateLabelEnum(stagedEnum.toString(), labels, enumFile, enumClassName)
         }
-        val installedNestedEnumRevision = if (enumInImages && stagedEnum != null) readTemplateFileRevision(stagedEnum) else null
 
         // UI 的进度回调会检查取消；最后一次回调后仍可能在生成 COCO/枚举期间取消。
         onProgress(completed, total)
@@ -357,19 +358,19 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             }
         } catch (error: Throwable) {
             val rollbackErrors = mutableListOf<String>()
+            val retained = mutableListOf<TemplateRollbackCapture>()
             for (move in moves.asReversed()) {
                 try {
                     if (move.protectedFile != null) {
-                        rollbackTemplateFile(move.protectedFile, enumWorkspace!!)
+                        rollbackTemplateFile(move.protectedFile, enumWorkspace!!)?.let(retained::add)
                         continue
                     }
                     if (move.installed) {
                         Files.move(move.destination, move.staged)
                     }
                     if (move.hadOriginal) Files.move(move.backup, move.destination)
-                    if (move.installed && enumInImages && move.destination == targetImagesDir &&
-                        readTemplateFileRevision(stagedEnum!!) != installedNestedEnumRevision) {
-                        throw TemplateEnumRevisionChangedException(enumTarget!!)
+                    if (move.installed && enumInImages && move.destination == targetImagesDir) {
+                        retained += TemplateRollbackCapture(enumTarget!!, stagedEnum!!)
                     }
                 } catch (rollbackError: Throwable) {
                     rollbackErrors.add(rollbackError.toString())
@@ -379,9 +380,13 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
                 preserveStaging = true
                 val backupLocations = listOfNotNull(stagingRoot, enumStagingRoot, enumWorkspace).joinToString(", ")
                 throw IllegalStateException(
-                    "Export failed and rollback was incomplete; backups remain at $backupLocations: ${rollbackErrors.joinToString("; ")}",
+                    "Export failed and rollback was incomplete; backups remain at $backupLocations: ${(rollbackErrors + retained.map { "${it.file} → ${it.captured}" }).joinToString("; ")}",
                     error,
                 )
+            }
+            if (retained.isNotEmpty()) {
+                preserveStaging = true
+                throw TemplateExportRolledBackException(retained, error)
             }
             throw error
         }

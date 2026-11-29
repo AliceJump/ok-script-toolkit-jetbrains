@@ -410,6 +410,140 @@ class SplitTemplateExportTest {
     }
 
     @Test
+    fun `Split export exposes the exact captured recovery location in its top level failure message`() {
+        val f = fixture()
+        SplitTemplateExport.export(f.data, f.source, f.assets)
+        val output = f.assets.resolve("templates")
+        val crop = Files.list(output).use { it.toList().single() }
+        val original = Files.readAllBytes(crop)
+        val enumFile = Files.writeString(f.assets.resolve("Labels.py"), "original enum")
+        val commitFailure = IllegalStateException("injected final enum failure")
+        var quarantine: Path? = null
+        var originalBackup: Path? = null
+        val operations = SplitTemplateFileOperations(
+            commit = { move, workspace ->
+                if (move.destination == enumFile) throw commitFailure
+                commitTemplateFile(move, workspace)
+                if (move.destination == crop) originalBackup = move.backup
+            },
+            rollback = { move, workspace ->
+                rollbackTemplateFile(move, workspace, moveEntry = { from, to ->
+                    if (from == crop) {
+                        // Replace only after rollback's NOFOLLOW precheck, before its actual capture.
+                        Files.delete(from)
+                        Files.writeString(Files.createDirectory(from).resolve("keep.txt"), "external directory content")
+                        quarantine = to
+                    }
+                    Files.move(from, to)
+                })
+            },
+        )
+        val failure = assertFailsWith<IllegalStateException> {
+            SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile,
+                writeEnum = { file, _ -> Files.writeString(file, "generated enum"); Unit },
+                expectedEnumRevision = readTemplateFileRevision(enumFile), fileOperations = operations)
+        }
+        val captured = assertNotNull(quarantine, "the actual export must reach rollback's capture race")
+        assertTrue(failure.cause === commitFailure)
+        assertTrue(failure.message!!.contains(crop.toString()), "the UI only displays the top-level message")
+        assertTrue(failure.message!!.contains(captured.toString()), "report the exact quarantine entry, not only its workspace")
+        assertTrue(failure.suppressed.any { it.message?.contains(captured.toString()) == true })
+        assertEquals("external directory content", Files.readString(captured.resolve("keep.txt")))
+        assertContentEquals(original, Files.readAllBytes(assertNotNull(originalBackup)))
+        assertEquals("original enum", Files.readString(enumFile))
+        assertFalse(Files.exists(crop), "do not use a non-atomic directory restore over a concurrent public entry")
+    }
+
+    @Test
+    fun `case only Split names install new casing and roll back to the original casing`() {
+        for (insensitive in listOf(false, true)) for (fail in listOf(false, true)) {
+            val f = fixture()
+            f.data.categories[0] = CocoCategory(1, "Foo")
+            val enumFile = f.assets.resolve("Labels.py")
+            val writeEnum: (Path, List<String>) -> Unit = { file, names -> Files.writeString(file, names.joinToString("\n")); Unit }
+            SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum)
+            val output = f.assets.resolve("templates")
+            val oldFile = output.resolve("Foo_12x10_2_3.png")
+            val newFile = output.resolve("foo_12x10_2_3.png")
+            val original = Files.readAllBytes(oldFile)
+            f.data.categories[0] = CocoCategory(1, "foo")
+            val commitFailure = IllegalStateException("injected case-only enum failure")
+            val operations = SplitTemplateFileOperations(
+                commit = { move, workspace ->
+                    if (fail && move.destination == enumFile) throw commitFailure
+                    commitTemplateFile(move, workspace)
+                },
+                // Model only the OS's alias queries; all rendering and file mutations stay real.
+                readExistingRevision = { file ->
+                    readTemplateFileRevision(if (insensitive && file == newFile && !Files.exists(newFile) && Files.exists(oldFile)) oldFile else file)
+                },
+                sameExistingFile = { first, second ->
+                    if (insensitive && first == oldFile && second == newFile && !Files.exists(newFile) && Files.exists(oldFile)) true
+                    else Files.isSameFile(first, second)
+                },
+            )
+            val publish = {
+                SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum,
+                    expectedEnumRevision = readTemplateFileRevision(enumFile), fileOperations = operations)
+            }
+            if (fail) assertTrue(assertFailsWith<TemplateExportRolledBackException>(block = publish).cause === commitFailure)
+            else publish()
+            val expected = if (fail) oldFile else newFile
+            assertEquals(listOf(expected), Files.list(output).use { entries -> entries.filter { !it.fileName.toString().startsWith(".ok-toolkit-") }.toList() })
+            assertContentEquals(original, Files.readAllBytes(expected))
+            if (!fail) assertEquals(listOf(newFile), Files.list(output).use { it.toList() })
+        }
+    }
+
+    @Test
+    fun `failed Split export retains descriptor writes after quarantine inspection and restores old output`() {
+        val f = fixture()
+        SplitTemplateExport.export(f.data, f.source, f.assets)
+        val output = f.assets.resolve("templates")
+        val crop = Files.list(output).use { it.toList().single() }
+        val original = Files.readAllBytes(crop)
+        val enumFile = Files.writeString(f.assets.resolve("Labels.py"), "original enum")
+        val rejected = IllegalStateException("injected final enum failure")
+        var writer: java.nio.channels.SeekableByteChannel? = null
+        var wroteLate = false
+        val operations = SplitTemplateFileOperations(
+            commit = { move, workspace ->
+                if (move.destination == enumFile) throw rejected
+                commitTemplateFile(move, workspace)
+                if (move.destination == crop) writer = Files.newByteChannel(crop, java.nio.file.StandardOpenOption.WRITE)
+            },
+            rollback = { move, workspace ->
+                rollbackTemplateFile(move, workspace, readRevision = { file ->
+                    val revision = readTemplateFileRevision(file)
+                    if (move.destination == crop && file.fileName.toString().startsWith("rollback-")) {
+                        val bytes = "late external descriptor write".toByteArray()
+                        writer!!.position(0)
+                        writer!!.write(java.nio.ByteBuffer.wrap(bytes))
+                        writer!!.truncate(bytes.size.toLong())
+                        wroteLate = true
+                    }
+                    revision
+                })
+            },
+        )
+        val failure = try {
+            assertFailsWith<TemplateExportRolledBackException> {
+                SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile,
+                    writeEnum = { file, _ -> Files.writeString(file, "generated enum"); Unit },
+                    expectedEnumRevision = readTemplateFileRevision(enumFile), fileOperations = operations)
+            }
+        } finally { writer?.close() }
+        assertTrue(wroteLate)
+        assertTrue(failure.cause === rejected)
+        val capture = failure.captures.single { it.file == crop }
+        assertEquals("late external descriptor write", Files.readString(capture.captured))
+        assertContentEquals(original, Files.readAllBytes(crop))
+        assertEquals("original enum", Files.readString(enumFile))
+        assertTrue(failure.message!!.contains(capture.captured.toString()))
+        assertFalse(failure.message!!.contains("rollback was incomplete"))
+    }
+
+    @Test
     fun `final callback observes all prepared installs and original output before any capture`() {
         val f = fixture()
         val enumFile = f.root.resolve("Labels.py")

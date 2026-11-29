@@ -18,11 +18,55 @@ internal fun resolveTemplatePhysicalPath(value: Path): Path {
     return resolveTemplatePhysicalPath(parent).resolve(absolute.fileName)
 }
 
+private fun opaqueDirectoryLink(attributes: BasicFileAttributes): Boolean =
+    System.getProperty("os.name").startsWith("Windows", ignoreCase = true) && attributes.isDirectory && attributes.isOther
+
+internal fun templateDirectoryIsLink(file: Path): Boolean {
+    val attributes = try { Files.readAttributes(file, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
+    catch (_: NoSuchFileException) { return false }
+    return attributes.isSymbolicLink || opaqueDirectoryLink(attributes)
+}
+
+/** Follow each link so an outside alias cannot conceal a dependency inside the replaced folder. */
+internal fun templatePathLinkInside(file: Path, directory: Path): Path? {
+    val absolute = file.toAbsolutePath().normalize()
+    var current = absolute.root
+    val pending = java.util.ArrayDeque(absolute.map(Path::toString))
+    val visited = mutableSetOf<Path>()
+    while (pending.isNotEmpty()) {
+        val component = pending.removeFirst()
+        if (component == ".") continue
+        if (component == "..") { current = current.parent ?: current; continue }
+        val entry = current.resolve(component)
+        val attributes = try { Files.readAttributes(entry, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
+        catch (_: NoSuchFileException) { return null }
+        if (attributes.isSymbolicLink || opaqueDirectoryLink(attributes)) {
+            val physicalEntry = entry.parent.toRealPath().resolve(entry.fileName)
+            if (physicalEntry.startsWith(directory)) return physicalEntry
+            require(!opaqueDirectoryLink(attributes)) {
+                OkScriptToolkitBundle.message("templateAsset.exportEnumOpaqueLink", physicalEntry)
+            }
+            if (!visited.add(physicalEntry)) entry.toRealPath() // The final enum may not exist yet.
+            val target = Files.readSymbolicLink(entry)
+            current = if (target.isAbsolute) target.root else entry.parent
+            target.map(Path::toString).asReversed().forEach(pending::addFirst)
+        } else current = entry
+    }
+    return null
+}
+
 internal data class TemplateFileMove(
     val destination: Path, val staged: Path?, val backup: Path, val expected: TemplateFileRevision,
     val changed: () -> RuntimeException,
     var hadOriginal: Boolean = false, var installed: TemplateFileRevision? = null,
     var preflighted: Boolean = false, var prepared: Pair<Path, TemplateFileRevision>? = null,
+    val original: Path = destination,
+)
+
+data class TemplateRollbackCapture(val file: Path, val captured: Path)
+
+class TemplateExportRolledBackException(val captures: List<TemplateRollbackCapture>, cause: Throwable) : IllegalStateException(
+    OkScriptToolkitBundle.message("templateAsset.exportRolledBackFilesKept", captures.joinToString(", ") { "${it.file} → ${it.captured}" }, cause.toString()), cause,
 )
 
 class PublishedTemplateBackupsChangedException(val paths: List<Path>, val details: List<String>) : IllegalStateException(
@@ -85,7 +129,7 @@ internal fun prepareTemplateFileMove(
     workspace: Path,
     readRevision: (Path) -> TemplateFileRevision = ::readTemplateFileRevision,
 ) {
-    requireTemplateFileRevision(move.destination, move.expected, move.changed, readRevision)
+    requireTemplateFileRevision(move.original, move.expected, move.changed, readRevision)
     Files.createDirectories(move.backup.parent)
     if (move.staged == null) { move.preflighted = true; return }
     val temporary = workspace.resolve(".ok-toolkit-install-${UUID.randomUUID()}.tmp")
@@ -113,11 +157,11 @@ internal fun commitTemplateFile(
 ) {
     if (!move.preflighted) prepareTemplateFileMove(move, workspace, readRevision)
     try {
-        requireTemplateFileMetadata(move.destination, move.expected, move.changed)
+        requireTemplateFileMetadata(move.original, move.expected, move.changed)
         if (move.expected != TemplateFileRevision.Missing) {
-            try { moveEntry(move.destination, move.backup) }
+            try { moveEntry(move.original, move.backup) }
             catch (error: NoSuchFileException) {
-                requireTemplateFileMetadata(move.destination, move.expected, move.changed)
+                requireTemplateFileMetadata(move.original, move.expected, move.changed)
                 throw error
             }
             move.hadOriginal = true
@@ -148,7 +192,8 @@ internal fun rollbackTemplateFile(
     workspace: Path,
     readRevision: (Path) -> TemplateFileRevision = ::readTemplateFileRevision,
     moveEntry: (Path, Path) -> Unit = { source, target -> Files.move(source, target); Unit },
-) {
+): TemplateRollbackCapture? {
+    var retained: TemplateRollbackCapture? = null
     if (move.installed != null) {
         val publicEntry = try { Files.readAttributes(move.destination, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
         catch (_: NoSuchFileException) { null }
@@ -163,11 +208,20 @@ internal fun rollbackTemplateFile(
                 restoreCapturedEntry(move, quarantine, error)
                 throw error
             }
-            Files.delete(quarantine)
+            // An open external descriptor can write after the comparison. Retain this pathname
+            // on failed publication while restoring the previous public output.
+            retained = TemplateRollbackCapture(move.destination, quarantine)
         }
     }
     if (move.hadOriginal) {
-        linkTemplateFileWithoutReplacing(move.backup, move.destination, move.changed)
-        Files.delete(move.backup)
+        try {
+            linkTemplateFileWithoutReplacing(move.backup, move.original, move.changed)
+            Files.delete(move.backup)
+        } catch (error: Throwable) {
+            if (retained != null) throw IllegalStateException(OkScriptToolkitBundle.message("templateAsset.exportCapturedEntryKept",
+                move.destination, retained.captured, error.toString()), error)
+            throw error
+        }
     }
+    return retained
 }

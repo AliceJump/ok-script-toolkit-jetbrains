@@ -2,9 +2,13 @@ package com.alicejump.okscripttoolkit.core
 
 import com.alicejump.okscripttoolkit.TestTmp
 import java.awt.image.BufferedImage
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.zip.CRC32
 import javax.imageio.ImageIO
+import javax.imageio.IIOImage
+import javax.imageio.ImageWriteParam
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -305,6 +309,79 @@ class RuntimeTemplateSourcesTest {
         Files.delete(folder.resolve("annotation.json"))
         png(folder.resolve("button_20x12_19_3.png"), 4, 2)
         assertFailsWith<IllegalArgumentException> { RuntimeTemplateSources.loadSplit(folder, root) }
+    }
+
+    @Test
+    fun `a readable PNG header with broken pixels falls back to Packed and is rechecked after repair`() {
+        val root = TestTmp.create("runtime-split-pixels").toPath()
+        val authoring = source(root)
+        val folder = root.resolve("assets/templates")
+        val crop = folder.resolve("button_20x12_2_3.png")
+        png(crop, 4, 2)
+        png(folder.resolve("main_only_20x12_2_3.png"), 4, 2)
+        val valid = Files.readAllBytes(crop)
+        val stamp = Files.getLastModifiedTime(crop)
+        val sources = listOf(RuntimeTemplateSources.Source(root, listOf(authoring), folder))
+        assertEquals(crop, RuntimeTemplateSources.load(sources).getValue("button").imagePath)
+        val broken = valid.copyOf()
+        val idat = broken.indices.first { index -> index + 4 <= broken.size &&
+            broken.copyOfRange(index, index + 4).contentEquals("IDAT".toByteArray()) }
+        val idatLength = ByteBuffer.wrap(valid, idat - 4, 4).int
+        broken[idat + 4] = 0 // Invalid zlib header; the PNG header and file size are unchanged.
+        val checksum = CRC32().also { it.update(broken, idat, idatLength + 4) }
+        ByteBuffer.wrap(broken, idat + idatLength + 4, 4).putInt(checksum.value.toInt())
+        val brokenCrc = valid.copyOf()
+        brokenCrc[idat + idatLength + 4] = (brokenCrc[idat + idatLength + 4].toInt() xor 1).toByte()
+        val withoutTrailer = valid.copyOfRange(idat, idat + idatLength)
+        val shortChecksum = CRC32().also { it.update(withoutTrailer) }
+        val truncatedTrailer = valid.copyOfRange(0, idat - 4) + ByteBuffer.allocate(4).putInt(idatLength - 4).array() +
+            withoutTrailer + ByteBuffer.allocate(4).putInt(shortChecksum.value.toInt()).array() +
+            valid.copyOfRange(idat + idatLength + 8, valid.size)
+        for (bytes in listOf(valid.copyOf(33), brokenCrc, broken, truncatedTrailer)) {
+            Files.write(crop, bytes)
+            Files.setLastModifiedTime(crop, stamp)
+            val errors = mutableListOf<Pair<Path, Throwable>>()
+            val fallback = RuntimeTemplateSources.load(sources) { file, error -> errors += file to error }
+            assertEquals(root.resolve("ok_templates/original.png"), fallback.getValue("button").imagePath)
+            assertFalse("main_only" in fallback, "a broken pixel stream invalidates the whole Split source")
+            assertEquals(folder, errors.single().first)
+            assertTrue(errors.single().second.message.orEmpty().contains(crop.fileName.toString()))
+            assertFailsWith<IllegalArgumentException> { RuntimeTemplateSources.hasSplitTemplates(folder) }
+            Files.write(crop, valid)
+            Files.setLastModifiedTime(crop, stamp)
+            assertEquals(crop, RuntimeTemplateSources.load(sources).getValue("button").imagePath,
+                "a fresh load revalidates pixels even when size, timestamp and file identity are reused")
+        }
+    }
+
+    @Test
+    fun `complete decoding keeps indexed low-bit-depth sixteen-bit and interlaced PNGs readable`() {
+        val root = TestTmp.create("runtime-split-png-formats").toPath()
+        val folder = Files.createDirectories(root.resolve("assets/templates"))
+        val types = listOf(BufferedImage.TYPE_BYTE_BINARY, BufferedImage.TYPE_BYTE_INDEXED,
+            BufferedImage.TYPE_BYTE_GRAY, BufferedImage.TYPE_USHORT_GRAY, BufferedImage.TYPE_INT_RGB,
+            BufferedImage.TYPE_INT_ARGB)
+        for ((index, type) in types.withIndex()) {
+            for (interlaced in listOf(false, true)) {
+                val name = "format_${index}_${interlaced}"
+                val file = folder.resolve("${name}_20x12_2_3.png")
+                val writer = ImageIO.getImageWritersByFormatName("png").next()
+                try {
+                    ImageIO.createImageOutputStream(file.toFile()).use { output ->
+                        writer.output = output
+                        val parameters = writer.defaultWriteParam
+                        parameters.progressiveMode = if (interlaced) ImageWriteParam.MODE_DEFAULT else ImageWriteParam.MODE_DISABLED
+                        writer.write(null, IIOImage(BufferedImage(9, 8, type), null, null), parameters)
+                    }
+                } finally { writer.dispose() }
+                val bytes = Files.readAllBytes(file)
+                assertEquals(if (interlaced) 1 else 0, bytes[28].toInt(), "fixture uses the requested PNG interlace mode")
+                if (type == BufferedImage.TYPE_USHORT_GRAY) assertEquals(16, bytes[24].toInt())
+                if (type == BufferedImage.TYPE_BYTE_BINARY) assertEquals(1, bytes[24].toInt())
+                val feature = RuntimeTemplateSources.loadSplit(folder, root).getValue(name)
+                assertEquals(9 to 8, feature.width to feature.height)
+            }
+        }
     }
 
     @Test

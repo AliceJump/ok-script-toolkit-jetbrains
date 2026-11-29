@@ -72,7 +72,7 @@ class TemplateAssetDataServicePublishRevisionTest {
     }
 
     @Test
-    fun `Packed enum directory aliases into images work for both existing and missing files`() {
+    fun `Packed supports stable external directory aliases for existing and missing enum files`() {
         for (existing in listOf(false, true)) {
             val f = fixture()
             val images = f.assets.resolve("images")
@@ -88,6 +88,18 @@ class TemplateAssetDataServicePublishRevisionTest {
             assertEquals(publishedEnum, Files.readString(enumFile))
             assertEquals(setOf("button"), RuntimeTemplateSources.loadCoco(f.assets.resolve("coco_annotations.json"), f.root).keys)
         }
+        val f = fixture()
+        val directory = Files.createDirectories(f.root.resolve("enum-directory"))
+        val actualParent = Files.createDirectories(directory.resolve("sub"))
+        val alias = runCatching { Files.createSymbolicLink(f.root.resolve("enum-alias"), directory) }.getOrNull() ?: return
+        Files.createSymbolicLink(directory.resolve("again"), Path.of("../enum-alias/sub"))
+        val enumFile = alias.resolve("again/NewLabels.py")
+        assertEquals(TemplateFileRevision.Missing, readTemplateFileRevision(enumFile))
+        f.service.saveToAssets(f.assets.toString(), true, enumFile.toString(), TemplateExportFormat.PACKED,
+            expectedEnumRevision = TemplateFileRevision.Missing, enumClassName = "ApprovedFeatures") { _, _ -> }
+        assertTrue(Files.readString(enumFile).contains("class ApprovedFeatures(str, Enum):"))
+        assertEquals(Files.readString(enumFile), Files.readString(actualParent.resolve("NewLabels.py")),
+            "revisiting a stable directory link in a finite path is not a missing-file error or a cycle")
     }
 
     @Test
@@ -111,6 +123,32 @@ class TemplateAssetDataServicePublishRevisionTest {
             assertTrue(Files.isSymbolicLink(images))
             assertEquals(physicalImages, Files.readSymbolicLink(images))
             assertEquals("original enum", Files.readString(enumFile))
+            assertOriginalOutputs(f)
+            assertEquals(null, exportStage(f.assets))
+        }
+    }
+
+    @Test
+    fun `Packed rejects enum paths whose directory alias is inside the replaced images tree`() {
+        for (existing in listOf(false, true)) {
+            val f = fixture()
+            val images = f.assets.resolve("images")
+            val actualParent = Files.createDirectories(images.resolve("real"))
+            val alias = runCatching { Files.createSymbolicLink(images.resolve("alias"), actualParent) }.getOrNull() ?: return
+            val enumFile = alias.resolve("Labels.py")
+            if (existing) Files.writeString(enumFile, "original enum")
+            val reviewed = readTemplateFileRevision(enumFile)
+            var progressCalls = 0
+            val error = assertFailsWith<IllegalArgumentException> {
+                f.service.saveToAssets(f.assets.toString(), true, enumFile.toString(), TemplateExportFormat.PACKED,
+                    expectedEnumRevision = reviewed, enumClassName = "ApprovedFeatures") { _, _ -> progressCalls++ }
+            }
+            assertEquals(OkScriptToolkitBundle.message("templateAsset.exportEnumInternalLink", alias), error.message)
+            assertEquals(0, progressCalls, "an alias removed with the old images cannot locate the committed enum")
+            assertTrue(Files.isSymbolicLink(alias))
+            assertEquals(actualParent, Files.readSymbolicLink(alias))
+            assertEquals(existing, Files.exists(enumFile))
+            if (existing) assertEquals("original enum", Files.readString(enumFile))
             assertOriginalOutputs(f)
             assertEquals(null, exportStage(f.assets))
         }
@@ -144,7 +182,7 @@ class TemplateAssetDataServicePublishRevisionTest {
         val enumFile = Files.writeString(f.assets.resolve("images/Labels.py"), "old enum")
         val reviewed = readTemplateFileRevision(enumFile)
         var injected = false
-        assertFailsWith<IllegalStateException> {
+        val error = assertFailsWith<TemplateExportRolledBackException> {
             f.service.saveToAssets(f.assets.toString(), true, enumFile.toString(), TemplateExportFormat.PACKED,
                 expectedEnumRevision = reviewed, enumClassName = "ApprovedFeatures") { done, total ->
                 val stage = exportStage(f.assets)
@@ -157,6 +195,10 @@ class TemplateAssetDataServicePublishRevisionTest {
         }
         assertTrue(injected)
         val stage = checkNotNull(exportStage(f.assets))
+        assertTrue(error.captures.any { it.file == enumFile && it.captured == stage.resolve("images/Labels.py") })
+        assertTrue(error.message.orEmpty().contains(stage.resolve("images/Labels.py").toString()),
+            "a complete rollback reports retained external files without calling restoration incomplete")
+        assertTrue(error.cause != null, "the original commit failure remains available for diagnosis")
         assertEquals("external version after rendering", Files.readString(stage.resolve("images/Labels.py")))
         assertEquals("old enum", Files.readString(f.assets.resolve("images/Labels.py")))
         assertEquals("old packed image", Files.readString(f.assets.resolve("images/old.png")))
