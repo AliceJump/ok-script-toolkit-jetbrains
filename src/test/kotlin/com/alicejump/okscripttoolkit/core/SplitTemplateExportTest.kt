@@ -303,7 +303,7 @@ class SplitTemplateExportTest {
     fun `enum validation confirms disappearance between stat and open and retains permission failures`() {
         val f = fixture()
         val file = f.root.resolve("Labels.py")
-        for (race in listOf("missing", "replacement", "unchanged", "permission")) {
+        for (race in listOf("missing", "replacement", "unchanged", "permission", "unstable")) {
             Files.writeString(file, "approved enum")
             val expected = readTemplateFileRevision(file)
             var reads = 0
@@ -312,6 +312,7 @@ class SplitTemplateExportTest {
                 reads++
                 if (reads == 1) {
                     if (race == "permission") throw denied
+                    if (race == "unstable") throw TemplateFileChangedDuringReadException(path)
                     if (race == "missing") Files.delete(path)
                     if (race == "replacement") Files.writeString(path, "replacement enum")
                     throw java.nio.file.NoSuchFileException(path.toString())
@@ -323,8 +324,121 @@ class SplitTemplateExportTest {
                 "unchanged" -> requireEnumRevision(file, expected, inspect)
                 else -> assertFailsWith<TemplateEnumRevisionChangedException> { requireEnumRevision(file, expected, inspect) }
             }
-            assertEquals(if (race == "permission") 1 else 2, reads)
+            assertEquals(if (race == "permission" || race == "unstable") 1 else 2, reads)
         }
+    }
+
+    @Test
+    fun `review snapshot text and digest use the same bytes and missing has an empty snapshot`() {
+        val f = fixture()
+        val file = f.root.resolve("Labels.py")
+        val missing = readTemplateFileSnapshot(file)
+        assertContentEquals(byteArrayOf(), missing.bytes)
+        assertEquals(TemplateFileRevision.Missing, missing.revision)
+        val content = "class ApprovedLabels: 中文 = 'approved'\n".toByteArray(Charsets.UTF_8)
+        Files.write(file, content)
+        val snapshot = readTemplateFileSnapshot(file)
+        assertContentEquals(content, snapshot.bytes)
+        assertEquals(readTemplateFileRevision(file), snapshot.revision)
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(snapshot.bytes).joinToString("") { "%02x".format(it) }
+        assertEquals(digest, (snapshot.revision as TemplateFileRevision.Present).sha256)
+    }
+
+    @Test
+    fun `rollback leaves known special entries in place and reports captured directories without overwriting public replacements`() {
+        for (race in listOf("directory", "symlink", "captured-directory", "captured-with-public")) {
+            val f = fixture()
+            val destination = Files.writeString(f.root.resolve("Labels.py"), "original")
+            val staged = Files.writeString(f.root.resolve("new.py"), "generated")
+            val backup = f.root.resolve("old.py")
+            val workspace = prepareTemplateFileWorkspace(f.root)
+            val changed = IllegalStateException("changed during rollback")
+            val move = TemplateFileMove(destination, staged, backup, readTemplateFileRevision(destination), { changed })
+            commitTemplateFile(move, workspace)
+            fun replace() {
+                Files.delete(destination)
+                if (race == "symlink") Files.createSymbolicLink(destination, staged)
+                else Files.writeString(Files.createDirectory(destination).resolve("keep"), "external directory")
+            }
+            var captured: Path? = null
+            val failure = if (race.startsWith("captured")) {
+                assertFailsWith<IllegalStateException> {
+                    rollbackTemplateFile(move, workspace, moveEntry = { from, to ->
+                        replace()
+                        captured = to
+                        Files.move(from, to)
+                        if (race == "captured-with-public") Files.writeString(Files.createDirectory(from).resolve("keep"), "newer public directory")
+                    })
+                }
+            } else {
+                replace()
+                assertFailsWith<IllegalStateException> {
+                    rollbackTemplateFile(move, workspace, moveEntry = { _, _ -> error("known special entries must not move") })
+                }
+            }
+            assertEquals("original", Files.readString(backup))
+            if (captured != null) {
+                assertTrue(failure.message!!.contains(destination.toString()))
+                assertTrue(failure.message!!.contains(captured.toString()))
+                assertEquals("external directory", Files.readString(captured!!.resolve("keep")))
+                if (race == "captured-with-public") assertEquals("newer public directory", Files.readString(destination.resolve("keep")))
+                else assertFalse(Files.exists(destination))
+            } else {
+                assertTrue(failure === changed)
+                if (race == "symlink") assertTrue(Files.isSymbolicLink(destination))
+                else assertEquals("external directory", Files.readString(destination.resolve("keep")))
+            }
+        }
+    }
+
+    @Test
+    fun `rollback restores captured ordinary entries before propagating unreadable revision failures`() {
+        val f = fixture()
+        val destination = Files.writeString(f.root.resolve("Labels.py"), "original")
+        val staged = Files.writeString(f.root.resolve("new.py"), "generated")
+        val backup = f.root.resolve("old.py")
+        val workspace = prepareTemplateFileWorkspace(f.root)
+        val move = TemplateFileMove(destination, staged, backup, readTemplateFileRevision(destination), { IllegalStateException("changed") })
+        commitTemplateFile(move, workspace)
+        val denied = java.nio.file.AccessDeniedException(destination.toString())
+        assertTrue(assertFailsWith<java.nio.file.AccessDeniedException> {
+            rollbackTemplateFile(move, workspace, readRevision = { throw denied })
+        } === denied)
+        assertEquals("generated", Files.readString(destination))
+        assertEquals("original", Files.readString(backup))
+        assertEquals(0L, Files.list(workspace).use { it.count() })
+    }
+
+    @Test
+    fun `final callback observes all prepared installs and original output before any capture`() {
+        val f = fixture()
+        val enumFile = f.root.resolve("Labels.py")
+        val writeEnum: (Path, List<String>) -> Unit = { file, names -> Files.writeString(file, names.joinToString("\n")); Unit }
+        SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum)
+        val output = f.assets.resolve("templates")
+        val oldCrop = Files.list(output).use { it.toList().single() }
+        val original = Files.readAllBytes(oldCrop)
+        val originalEnum = Files.readAllBytes(enumFile)
+        val rejected = IllegalStateException("fresh project configuration changed")
+        var callbacks = 0
+        assertTrue(assertFailsWith<IllegalStateException> {
+            SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum,
+                expectedEnumRevision = readTemplateFileRevision(enumFile), beforeCommit = {
+                    callbacks++
+                    val prepared = listOf(output, f.root).flatMap { parent ->
+                        Files.list(parent).use { entries -> entries.filter { it.fileName.toString().startsWith(".ok-toolkit-publish-") }.toList() }
+                    }.flatMap { workspace -> Files.list(workspace).use { it.toList() } }
+                    assertEquals(2, prepared.count { it.fileName.toString().startsWith(".ok-toolkit-install-") })
+                    assertContentEquals(original, Files.readAllBytes(oldCrop))
+                    assertContentEquals(originalEnum, Files.readAllBytes(enumFile))
+                    throw rejected
+                })
+        } === rejected)
+        assertEquals(1, callbacks)
+        assertEquals(listOf(oldCrop), Files.list(output).use { it.toList() })
+        assertContentEquals(original, Files.readAllBytes(oldCrop))
+        assertContentEquals(originalEnum, Files.readAllBytes(enumFile))
+        assertFalse(Files.list(f.root).use { entries -> entries.anyMatch { it.fileName.toString().startsWith(".ok-toolkit-publish-") } })
     }
 
     @Test

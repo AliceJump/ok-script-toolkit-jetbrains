@@ -7,7 +7,6 @@ import java.nio.file.Path
 /** Publishing is limited to the two offered asset targets; runtime configuration is never rewritten. */
 internal object TemplatePublishPolicy {
     sealed interface PackedWarning {
-        data object UnknownConfig : PackedWarning
         data class ActiveSplit(val folder: Path, val identity: Path = folder.toRealPath()) : PackedWarning
         data class InvalidSplit(val folder: Path, val reason: String) : PackedWarning
     }
@@ -18,6 +17,7 @@ internal object TemplatePublishPolicy {
         data class SplitUnavailable(val folder: Path?, val unknownConfig: Boolean) : Validation
         data class InvalidPackedSource(val warning: PackedWarning.InvalidSplit) : Validation
         data class PackedSplitConflict(val folder: Path) : Validation
+        data object PackedConfigUnavailable : Validation
         data class ConfirmPacked(val warning: PackedWarning) : Validation
         data class EnumSplitConflict(val folder: Path) : Validation
         data class InvalidEnumPath(val file: Path) : Validation
@@ -27,6 +27,7 @@ internal object TemplatePublishPolicy {
     /** Re-evaluate the current configuration and source; acknowledgements apply only to the same warning. */
     fun validate(root: Path, targetName: String, format: TemplateExportFormat, config: WindowConfig?,
                  confirmed: Set<PackedWarning> = emptySet(), enumFile: Path? = null): Validation {
+        if (format == TemplateExportFormat.PACKED && config == null) return Validation.PackedConfigUnavailable
         if (enumFile != null) {
             if (!isPathInsideRoot(root.toString(), enumFile.toString())) return Validation.InvalidEnumPath(enumFile)
             try {
@@ -45,14 +46,16 @@ internal object TemplatePublishPolicy {
         }
         for (folder in protectedSplitFolders(root, config)) {
             try {
-                val images = physicalPath(root.resolve(targetName).resolve("images"))
                 val split = physicalPath(folder)
-                if (images.startsWith(split) || split.startsWith(images)) return Validation.PackedSplitConflict(folder)
+                for (name in listOf("images", "coco_annotations.json")) {
+                    val output = physicalPath(root.resolve(targetName).resolve(name))
+                    if (output.startsWith(split) || split.startsWith(output)) return Validation.PackedSplitConflict(folder)
+                }
             } catch (error: Exception) {
                 return Validation.InvalidPackedSource(PackedWarning.InvalidSplit(folder, error.message ?: error.javaClass.simpleName))
             }
         }
-        val warning = packedWarning(root, targetName, config) ?: return Validation.Ready
+        val warning = packedWarning(root, targetName, checkNotNull(config)) ?: return Validation.Ready
         if (warning is PackedWarning.InvalidSplit) return Validation.InvalidPackedSource(warning)
         val accepted = confirmed.any { prior ->
             if (prior is PackedWarning.ActiveSplit && warning is PackedWarning.ActiveSplit) prior.identity == warning.identity
@@ -89,8 +92,7 @@ internal object TemplatePublishPolicy {
         return samePath(active, root.resolve(targetName).resolve("templates"))
     }
 
-    fun packedWarning(root: Path, targetName: String, config: WindowConfig?): PackedWarning? {
-        if (unknownConfig(targetName, config)) return PackedWarning.UnknownConfig
+    fun packedWarning(root: Path, targetName: String, config: WindowConfig): PackedWarning? {
         val folder = splitFolder(root, targetName, config) ?: return null
         return try {
             if (RuntimeTemplateSources.hasSplitTemplates(folder)) PackedWarning.ActiveSplit(folder) else null

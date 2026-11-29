@@ -32,18 +32,26 @@ class TemplatePublishPolicyTest {
     }
 
     @Test
-    fun `failed probe blocks main Split and requires Packed confirmation without disabling custom`() {
+    fun `failed probe blocks every Packed target while custom Split remains available`() {
         val root = TestTmp.create("template-publish-unknown").toPath()
         png(root.resolve("assets/templates/button_20x12_2_3.png"))
         assertFalse(TemplatePublishPolicy.acceptsSplit(root, "assets", null))
         assertNull(TemplatePublishPolicy.splitFolder(root, "assets", null))
-        assertEquals(TemplatePublishPolicy.PackedWarning.UnknownConfig,
-            TemplatePublishPolicy.packedWarning(root, "assets", null))
         assertTrue(TemplatePublishPolicy.acceptsSplit(root, "ok_tasks/assets", null))
-        assertNull(TemplatePublishPolicy.packedWarning(root, "ok_tasks/assets", null))
+        for (target in listOf("assets", "ok_tasks/assets")) {
+            assertEquals(TemplatePublishPolicy.Validation.PackedConfigUnavailable,
+                TemplatePublishPolicy.validate(root, target, TemplateExportFormat.PACKED, null,
+                    setOf(TemplatePublishPolicy.PackedWarning.ActiveSplit(root.resolve("assets/templates")))))
+        }
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validate(root, "ok_tasks/assets", TemplateExportFormat.SPLIT, null))
+        assertNull(TemplatePublishPolicy.packedWarning(root, "ok_tasks/assets", WindowConfig()))
         png(root.resolve("ok_tasks/assets/templates/button_20x12_2_3.png"))
         assertIs<TemplatePublishPolicy.PackedWarning.ActiveSplit>(
-            TemplatePublishPolicy.packedWarning(root, "ok_tasks/assets", null))
+            TemplatePublishPolicy.packedWarning(root, "ok_tasks/assets", WindowConfig()))
+        assertEquals(TemplatePublishPolicy.Validation.PackedConfigUnavailable,
+            TemplatePublishPolicy.validate(root, "ok_tasks/assets", TemplateExportFormat.PACKED, null),
+            "a fixed custom target cannot establish where the unknown main Split source lives")
     }
 
     @Test
@@ -131,11 +139,9 @@ class TemplatePublishPolicyTest {
         assertEquals(TemplatePublishPolicy.PackedWarning.ActiveSplit(other), changed.warning)
         assertEquals(TemplatePublishPolicy.Validation.Ready,
             TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, changedConfig, confirmed + changed.warning))
-        val unknown = assertIs<TemplatePublishPolicy.Validation.ConfirmPacked>(
-            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, null, confirmed))
-        assertEquals(TemplatePublishPolicy.PackedWarning.UnknownConfig, unknown.warning)
-        assertEquals(TemplatePublishPolicy.Validation.Ready,
-            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, null, confirmed + unknown.warning))
+        assertEquals(TemplatePublishPolicy.Validation.PackedConfigUnavailable,
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, null, confirmed),
+            "past source confirmations cannot authorize a failed configuration probe")
 
         Files.writeString(main.resolve(".DS_Store"), "added while another dialog was open")
         assertIs<TemplatePublishPolicy.Validation.InvalidPackedSource>(
@@ -180,10 +186,10 @@ class TemplatePublishPolicyTest {
             TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, WindowConfig(templateFolderDeclared = true),
                 enumFile = root.resolve("assets/templates/Labels.py")), "an explicitly disabled main directory is not active")
         assertIs<TemplatePublishPolicy.Validation.EnumSplitConflict>(
-            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, null,
+            TemplatePublishPolicy.validate(root, "ok_tasks/assets", TemplateExportFormat.SPLIT, null,
                 enumFile = root.resolve("ok_tasks/assets/templates/Labels.py")), "custom remains active when the main probe fails")
         assertIs<TemplatePublishPolicy.Validation.EnumSplitConflict>(
-            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, null,
+            TemplatePublishPolicy.validate(root, "ok_tasks/assets", TemplateExportFormat.SPLIT, null,
                 enumFile = root.resolve("assets/templates/Labels.py")), "an unknown main configuration still protects its default Split folder")
         assertIs<TemplatePublishPolicy.Validation.EnumSplitConflict>(
             TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED,
@@ -212,11 +218,12 @@ class TemplatePublishPolicyTest {
     fun `Packed cannot replace any enabled Split directory even after a priority warning was accepted`() {
         val root = TestTmp.create("template-packed-destructive-source").toPath()
         for (target in listOf("assets", "ok_tasks/assets")) {
-            for (folder in listOf("$target/images/runtime", "$target/images", target)) {
+            for (folder in listOf("$target/images/runtime", "$target/images", "$target/coco_annotations.json/runtime",
+                "$target/coco_annotations.json", target)) {
                 val config = WindowConfig(templateFolder = folder, templateFolderDeclared = true)
                 val rejected = assertIs<TemplatePublishPolicy.Validation.PackedSplitConflict>(
                     TemplatePublishPolicy.validate(root, target, TemplateExportFormat.PACKED, config,
-                        confirmed = setOf(TemplatePublishPolicy.PackedWarning.UnknownConfig)))
+                        confirmed = setOf(TemplatePublishPolicy.PackedWarning.ActiveSplit(root))))
                 assertEquals(root.resolve(folder), rejected.folder)
             }
             assertEquals(TemplatePublishPolicy.Validation.Ready,
@@ -243,5 +250,26 @@ class TemplatePublishPolicyTest {
         assertIs<TemplatePublishPolicy.Validation.PackedSplitConflict>(TemplatePublishPolicy.validate(root, "assets",
             TemplateExportFormat.PACKED, WindowConfig(templateFolderDeclared = true)),
             "a main Packed export must protect the custom source too")
+    }
+
+    @Test
+    fun `Packed COCO output aliases cannot replace main or custom Split source content`() {
+        val root = TestTmp.create("template-packed-coco-alias").toPath()
+        val runtime = Files.createDirectories(root.resolve("runtime"))
+        val referenced = Files.writeString(runtime.resolve("existing.json"), "existing source content")
+        Files.createDirectories(root.resolve("assets"))
+        val coco = runCatching { Files.createSymbolicLink(root.resolve("assets/coco_annotations.json"), referenced) }.getOrNull() ?: return
+        assertIs<TemplatePublishPolicy.Validation.PackedSplitConflict>(TemplatePublishPolicy.validate(root, "assets",
+            TemplateExportFormat.PACKED, WindowConfig(templateFolder = "runtime", templateFolderDeclared = true)),
+            "COCO output inside an active folder must be checked even when images is elsewhere")
+        Files.delete(coco)
+        Files.createDirectories(coco)
+        val custom = root.resolve("ok_tasks/assets/templates")
+        Files.createDirectories(custom.parent)
+        Files.createSymbolicLink(custom, coco)
+        assertIs<TemplatePublishPolicy.Validation.PackedSplitConflict>(TemplatePublishPolicy.validate(root, "assets",
+            TemplateExportFormat.PACKED, WindowConfig(templateFolderDeclared = true)),
+            "the fixed custom source may also alias the Packed COCO output directory")
+        assertEquals("existing source content", Files.readString(referenced))
     }
 }

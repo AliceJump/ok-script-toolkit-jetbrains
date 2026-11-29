@@ -1,5 +1,6 @@
 package com.alicejump.okscripttoolkit.core
 
+import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import com.alicejump.okscripttoolkit.TestTmp
 import com.intellij.openapi.project.Project
 import java.awt.image.BufferedImage
@@ -71,6 +72,51 @@ class TemplateAssetDataServicePublishRevisionTest {
     }
 
     @Test
+    fun `Packed enum directory aliases into images work for both existing and missing files`() {
+        for (existing in listOf(false, true)) {
+            val f = fixture()
+            val images = f.assets.resolve("images")
+            val alias = runCatching { Files.createSymbolicLink(f.root.resolve("images-alias"), images) }.getOrNull() ?: return
+            val enumFile = alias.resolve("Labels.py")
+            if (existing) Files.writeString(enumFile, "old enum")
+            val reviewed = readTemplateFileRevision(enumFile)
+            f.service.saveToAssets(f.assets.toString(), true, enumFile.toString(), TemplateExportFormat.PACKED,
+                expectedEnumRevision = reviewed, enumClassName = "ApprovedFeatures") { _, _ -> }
+            val publishedEnum = Files.readString(images.resolve("Labels.py"))
+            assertTrue(publishedEnum.contains("class ApprovedFeatures(str, Enum):"))
+            assertTrue(publishedEnum.contains("button"))
+            assertEquals(publishedEnum, Files.readString(enumFile))
+            assertEquals(setOf("button"), RuntimeTemplateSources.loadCoco(f.assets.resolve("coco_annotations.json"), f.root).keys)
+        }
+    }
+
+    @Test
+    fun `Packed rejects enums physically inside linked images before staging any output`() {
+        for (independentAlias in listOf(false, true)) {
+            val f = fixture()
+            val images = f.assets.resolve("images")
+            val physicalImages = Files.move(images, f.root.resolve("physical-images"))
+            if (runCatching { Files.createSymbolicLink(images, physicalImages) }.isFailure) return
+            val enumParent = if (independentAlias)
+                Files.createSymbolicLink(f.root.resolve("enum-alias"), physicalImages) else images
+            val enumFile = Files.writeString(enumParent.resolve("Labels.py"), "original enum")
+            val reviewed = readTemplateFileRevision(enumFile)
+            var progressCalls = 0
+            val error = assertFailsWith<IllegalArgumentException> {
+                f.service.saveToAssets(f.assets.toString(), true, enumFile.toString(), TemplateExportFormat.PACKED,
+                    expectedEnumRevision = reviewed, enumClassName = "ApprovedFeatures") { _, _ -> progressCalls++ }
+            }
+            assertEquals(OkScriptToolkitBundle.message("templateAsset.exportLinkedImagesEnum", images), error.message)
+            assertEquals(0, progressCalls, "an unsupported linked output must be rejected before staging")
+            assertTrue(Files.isSymbolicLink(images))
+            assertEquals(physicalImages, Files.readSymbolicLink(images))
+            assertEquals("original enum", Files.readString(enumFile))
+            assertOriginalOutputs(f)
+            assertEquals(null, exportStage(f.assets))
+        }
+    }
+
+    @Test
     fun `Packed enum edited in images during staging preserves the external version and old outputs`() {
         val f = fixture()
         val enumFile = Files.writeString(f.assets.resolve("images/Labels.py"), "old enum")
@@ -93,7 +139,7 @@ class TemplateAssetDataServicePublishRevisionTest {
     }
 
     @Test
-    fun `Packed rollback retains changed installed nested enum and the original image backup`() {
+    fun `Packed rollback preserves changed installed enum and restores the original public images`() {
         val f = fixture()
         val enumFile = Files.writeString(f.assets.resolve("images/Labels.py"), "old enum")
         val reviewed = readTemplateFileRevision(enumFile)
@@ -112,10 +158,10 @@ class TemplateAssetDataServicePublishRevisionTest {
         assertTrue(injected)
         val stage = checkNotNull(exportStage(f.assets))
         assertEquals("external version after rendering", Files.readString(stage.resolve("images/Labels.py")))
-        assertEquals("old enum", Files.readString(stage.resolve("old-images/Labels.py")))
-        assertEquals("old packed image", Files.readString(stage.resolve("old-images/old.png")))
+        assertEquals("old enum", Files.readString(f.assets.resolve("images/Labels.py")))
+        assertEquals("old packed image", Files.readString(f.assets.resolve("images/old.png")))
         assertEquals("old packed annotations", Files.readString(f.assets.resolve("coco_annotations.json")))
-        assertFalse(Files.exists(f.assets.resolve("images")), "the preserved recovery directories must not be deleted or silently overwritten")
+        assertFalse(Files.exists(stage.resolve("old-images")), "the original images must return to their public runtime path")
     }
 
     private fun exportStage(assets: Path): Path? = Files.list(assets).use { entries ->

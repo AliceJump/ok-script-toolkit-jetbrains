@@ -17,7 +17,7 @@ internal object TemplateExportLocks {
     private val active = mutableSetOf<Path>()
 
     fun <T> withResources(target: Path, enumFile: Path? = null, additionalResources: List<Path> = emptyList(), action: () -> T): T {
-        val keys = (listOfNotNull(target, enumFile) + additionalResources).map(::physicalPath).distinct().sortedBy { it.toString() }
+        val keys = (listOfNotNull(target, enumFile) + additionalResources).map(::resolveTemplatePhysicalPath).distinct().sortedBy { it.toString() }
         synchronized(active) {
             val busy = keys.firstOrNull { key -> active.any { held -> key.startsWith(held) || held.startsWith(key) } }
             if (busy != null) error(message("templateAsset.exportBusy", busy))
@@ -87,12 +87,12 @@ object SplitTemplateExport {
         beforeCommit: () -> Unit = {},
         onProgress: (Int, Int) -> Unit = { _, _ -> },
     ): Unit = TemplateExportLocks.withResources(targetFolder, enumFile, listOf(targetFolder.resolve("templates"))) {
-        val source = physicalPath(sourceFolder)
-        val output = physicalPath(targetFolder.resolve("templates"))
+        val source = resolveTemplatePhysicalPath(sourceFolder)
+        val output = resolveTemplatePhysicalPath(targetFolder.resolve("templates"))
         require(!output.startsWith(source) && !source.startsWith(output)) {
             message("templateAsset.splitSourceOverlap")
         }
-        val enumTarget = enumFile?.let(::physicalPath)
+        val enumTarget = enumFile?.let(::resolveTemplatePhysicalPath)
         require(enumTarget == null || (!enumTarget.startsWith(output) && !output.startsWith(enumTarget) && !enumTarget.startsWith(source))) {
             message("templateAsset.splitEnumPathInvalid")
         }
@@ -109,6 +109,7 @@ object SplitTemplateExport {
         var enumStage: Path? = null
         var preserve = false
         val workspaces = linkedMapOf<Path, Path>()
+        val moves = mutableListOf<TemplateFileMove>()
         try {
             val rendered = Files.createDirectory(stage.resolve("new"))
             val seen = linkedMapOf<String, String>()
@@ -171,15 +172,12 @@ object SplitTemplateExport {
                 Files.createDirectories(stagedEnum.parent)
                 writeEnum(stagedEnum, seen.keys.sorted())
             }
-            beforeCommit()
             onProgress(data.annotations.size, data.annotations.size)
             // Revalidate before committing in case another editor added an unrelated file.
-            require(existingFiles(output) == existing && existing.all { readTemplateFileRevision(output.resolve(it)) == existingRevisions[it] }) {
+            require(existingFiles(output) == existing) {
                 message("templateAsset.splitOutputChanged")
             }
-            if (enumTarget != null && originalEnumRevision != null) requireEnumRevision(enumTarget, originalEnumRevision)
             Files.createDirectories(output)
-            val moves = mutableListOf<TemplateFileMove>()
             val changed = { IllegalStateException(message("templateAsset.splitOutputChanged")) }
             val newFiles = seen.values.toSet()
             for (filename in existing) if (filename !in newFiles) {
@@ -195,13 +193,19 @@ object SplitTemplateExport {
             }
             // Every target filesystem must support safe install and restoration before any old file moves.
             for (move in moves) workspaces.getOrPut(move.destination.parent) { prepareTemplateFileWorkspace(move.destination.parent) }
+            for (move in moves) prepareTemplateFileMove(move, workspaces.getValue(move.destination.parent))
             for (move in moves) if (move.expected != TemplateFileRevision.Missing) {
                 probeTemplateFileRestoration(move.destination, workspaces.getValue(move.destination.parent))
             }
+            beforeCommit()
+            // Keep the final callback next to capture. Full content checks still follow each capture.
+            require(existingFiles(output) == existing) { message("templateAsset.splitOutputChanged") }
+            for (move in moves) requireTemplateFileMetadata(move.destination, move.expected, move.changed)
             try {
                 for (move in moves) {
                     commitTemplateFile(move, workspaces.getValue(move.destination.parent))
                 }
+                require(existingFiles(output).toSet() == newFiles) { message("templateAsset.splitOutputChanged") }
             } catch (error: Throwable) {
                 val failures = mutableListOf<Throwable>()
                 for (move in moves.asReversed()) try {
@@ -220,6 +224,7 @@ object SplitTemplateExport {
                     listOfNotNull(stage, enumStage) + workspaces.values)
             } catch (error: Exception) { preserve = true; throw error }
         } finally {
+            moves.forEach(::discardPreparedTemplateFile)
             if (!preserve) {
                 stage.toFile().deleteRecursively()
                 enumStage?.toFile()?.deleteRecursively()
@@ -260,13 +265,6 @@ object SplitTemplateExport {
 /** Install or restore a completed file without a check-then-rename replacement window. */
 internal fun linkSplitFileWithoutReplacing(source: Path, target: Path) {
     linkTemplateFileWithoutReplacing(source, target) { IllegalStateException(message("templateAsset.splitOutputChanged")) }
-}
-
-private fun physicalPath(value: Path): Path {
-    val absolute = value.toAbsolutePath().normalize()
-    if (Files.exists(absolute)) return absolute.toRealPath()
-    val parent = absolute.parent ?: return absolute
-    return physicalPath(parent).resolve(absolute.fileName)
 }
 
 private fun message(key: String, vararg arguments: Any): String = OkScriptToolkitBundle.message(key, *arguments)

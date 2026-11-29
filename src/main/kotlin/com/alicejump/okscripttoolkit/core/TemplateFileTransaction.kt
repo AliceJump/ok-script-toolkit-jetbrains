@@ -3,16 +3,26 @@ package com.alicejump.okscripttoolkit.core
 import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.WRITE
 import java.util.UUID
+
+internal fun resolveTemplatePhysicalPath(value: Path): Path {
+    val absolute = value.toAbsolutePath().normalize()
+    if (Files.exists(absolute)) return absolute.toRealPath()
+    val parent = absolute.parent ?: return absolute
+    return resolveTemplatePhysicalPath(parent).resolve(absolute.fileName)
+}
 
 internal data class TemplateFileMove(
     val destination: Path, val staged: Path?, val backup: Path, val expected: TemplateFileRevision,
     val changed: () -> RuntimeException,
     var hadOriginal: Boolean = false, var installed: TemplateFileRevision? = null,
+    var preflighted: Boolean = false, var prepared: Pair<Path, TemplateFileRevision>? = null,
 )
 
 class PublishedTemplateBackupsChangedException(val paths: List<Path>, val details: List<String>) : IllegalStateException(
@@ -69,20 +79,15 @@ internal fun linkTemplateFileWithoutReplacing(source: Path, target: Path, change
     catch (_: FileAlreadyExistsException) { throw changed() }
 }
 
-internal fun commitTemplateFile(
+/** All large reads and installation copies precede the final project configuration callback. */
+internal fun prepareTemplateFileMove(
     move: TemplateFileMove,
     workspace: Path,
     readRevision: (Path) -> TemplateFileRevision = ::readTemplateFileRevision,
-    moveEntry: (Path, Path) -> Unit = { source, target -> Files.move(source, target); Unit },
 ) {
-    val current = requireTemplateFileRevision(move.destination, move.expected, move.changed, readRevision)
-    if (current != TemplateFileRevision.Missing) {
-        Files.createDirectories(move.backup.parent)
-        moveEntry(move.destination, move.backup)
-        move.hadOriginal = true
-        requireTemplateFileRevision(move.backup, move.expected, move.changed, readRevision)
-    }
-    if (move.staged == null) return
+    requireTemplateFileRevision(move.destination, move.expected, move.changed, readRevision)
+    Files.createDirectories(move.backup.parent)
+    if (move.staged == null) { move.preflighted = true; return }
     val temporary = workspace.resolve(".ok-toolkit-install-${UUID.randomUUID()}.tmp")
     var created = false
     try {
@@ -90,26 +95,73 @@ internal fun commitTemplateFile(
             created = true
             Files.copy(move.staged, output)
         }
-        val installed = readTemplateFileRevision(temporary)
-        linkTemplateFileWithoutReplacing(temporary, move.destination, move.changed)
-        move.installed = installed
-    } finally { if (created) Files.deleteIfExists(temporary) }
+        move.prepared = temporary to readTemplateFileRevision(temporary)
+        move.preflighted = true
+    } catch (error: Throwable) { if (created) Files.deleteIfExists(temporary); throw error }
+}
+
+internal fun discardPreparedTemplateFile(move: TemplateFileMove) {
+    move.prepared?.let { (file, _) -> runCatching { Files.deleteIfExists(file) } }
+    move.prepared = null
+}
+
+internal fun commitTemplateFile(
+    move: TemplateFileMove,
+    workspace: Path,
+    readRevision: (Path) -> TemplateFileRevision = ::readTemplateFileRevision,
+    moveEntry: (Path, Path) -> Unit = { source, target -> Files.move(source, target); Unit },
+) {
+    if (!move.preflighted) prepareTemplateFileMove(move, workspace, readRevision)
+    try {
+        requireTemplateFileMetadata(move.destination, move.expected, move.changed)
+        if (move.expected != TemplateFileRevision.Missing) {
+            try { moveEntry(move.destination, move.backup) }
+            catch (error: NoSuchFileException) {
+                requireTemplateFileMetadata(move.destination, move.expected, move.changed)
+                throw error
+            }
+            move.hadOriginal = true
+            requireTemplateFileRevision(move.backup, move.expected, move.changed, readRevision)
+        }
+        move.prepared?.let { (temporary, revision) ->
+            linkTemplateFileWithoutReplacing(temporary, move.destination, move.changed)
+            move.installed = revision
+        }
+    } finally { discardPreparedTemplateFile(move) }
+}
+
+private fun restoreCapturedEntry(move: TemplateFileMove, quarantine: Path, error: Throwable) {
+    try {
+        // A directory has no portable atomic no-replace rename. Keep it at its exact recovery
+        // location rather than check a public name and risk replacing a newer external entry.
+        if (!Files.readAttributes(quarantine, BasicFileAttributes::class.java, NOFOLLOW_LINKS).isRegularFile) throw error
+        linkTemplateFileWithoutReplacing(quarantine, move.destination, move.changed)
+        Files.delete(quarantine)
+    } catch (restoreError: Throwable) {
+        throw IllegalStateException(OkScriptToolkitBundle.message("templateAsset.exportCapturedEntryKept", move.destination, quarantine, restoreError.toString()), restoreError)
+    }
 }
 
 /** Capture the public entry before checking it, so a later replacement is never unlinked by mistake. */
 internal fun rollbackTemplateFile(
     move: TemplateFileMove,
     workspace: Path,
+    readRevision: (Path) -> TemplateFileRevision = ::readTemplateFileRevision,
     moveEntry: (Path, Path) -> Unit = { source, target -> Files.move(source, target); Unit },
 ) {
     if (move.installed != null) {
+        val publicEntry = try { Files.readAttributes(move.destination, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
+        catch (_: NoSuchFileException) { null }
+        if (publicEntry != null && !publicEntry.isRegularFile) throw move.changed()
         val quarantine = workspace.resolve("rollback-${UUID.randomUUID()}")
         val captured = try { moveEntry(move.destination, quarantine); true } catch (_: NoSuchFileException) { false }
         if (captured) {
-            if (readTemplateFileRevision(quarantine) != move.installed) {
-                linkTemplateFileWithoutReplacing(quarantine, move.destination, move.changed)
-                Files.delete(quarantine)
-                throw move.changed()
+            val current = try { readRevision(quarantine) }
+            catch (error: Throwable) { restoreCapturedEntry(move, quarantine, error); throw error }
+            if (current != move.installed) {
+                val error = move.changed()
+                restoreCapturedEntry(move, quarantine, error)
+                throw error
             }
             Files.delete(quarantine)
         }

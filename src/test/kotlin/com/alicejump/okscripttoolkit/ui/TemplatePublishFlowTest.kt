@@ -8,11 +8,11 @@ import com.alicejump.okscripttoolkit.core.CocoData
 import com.alicejump.okscripttoolkit.core.CocoImage
 import com.alicejump.okscripttoolkit.core.RuntimeTemplateSources
 import com.alicejump.okscripttoolkit.core.TemplateAssetDataService
-import com.alicejump.okscripttoolkit.core.TemplateEnumRevisionChangedException
 import com.alicejump.okscripttoolkit.core.TemplateExportFormat
 import com.alicejump.okscripttoolkit.core.TemplatePublishPolicy
 import com.alicejump.okscripttoolkit.core.WindowConfig
 import com.alicejump.okscripttoolkit.core.readTemplateFileRevision
+import com.alicejump.okscripttoolkit.core.readTemplateFileSnapshot
 import com.intellij.openapi.project.Project
 import java.awt.image.BufferedImage
 import java.lang.reflect.Proxy
@@ -33,7 +33,7 @@ class TemplatePublishFlowTest {
         val root = TestTmp.create("publish-original-root").toPath()
         val otherRoot = TestTmp.create("publish-changed-root").toPath()
         val plan = TemplatePublishPlan(root, "assets", root.resolve("labels.py").toString(), TemplateExportFormat.PACKED, "authoring",
-            setOf(TemplatePublishPolicy.PackedWarning.UnknownConfig))
+            setOf(TemplatePublishPolicy.PackedWarning.ActiveSplit(root)))
         assertSame(plan, plan.reuseFor(root.resolve(".")))
         assertNull(plan.reuseFor(otherRoot), "cross-root paths must not reach relativize or reuse a prior warning acknowledgement")
     }
@@ -54,20 +54,42 @@ class TemplatePublishFlowTest {
             plan.validateBeforeWrite({ root }, { WindowConfig() }))
     }
 
-    @Test fun `enum review never pairs displayed content with a different file version`() {
+    @Test fun `enum review uses the snapshot bytes and revision together across an ABA edit`() {
         val root = TestTmp.create("publish-enum-review-version").toPath()
         val file = Files.writeString(root.resolve("Labels.py"), "class OldLabels:\n    pass\n")
-        assertFailsWith<TemplateEnumRevisionChangedException> {
-            readTemplateEnumForReview(file, "ApprovedLabels") { current ->
-                val shown = Files.readString(current)
-                Files.writeString(current, "class ExternalLabels:\n    pass\n")
-                shown
-            }
+        val original = readTemplateFileRevision(file)
+        val modified = Files.getLastModifiedTime(file)
+        var reads = 0
+        val review = readTemplateEnumForReview(file, "ApprovedLabels") { current ->
+            reads++
+            Files.writeString(current, "class ExternalLabels:\n    pass\n")
+            val snapshot = readTemplateFileSnapshot(current)
+            Files.writeString(current, "class OldLabels:\n    pass\n")
+            Files.setLastModifiedTime(current, modified)
+            snapshot
         }
-        val review = readTemplateEnumForReview(file, "ApprovedLabels")
+        assertEquals(1, reads, "displayed text and expected revision must come from one read")
+        assertEquals(original, readTemplateFileRevision(file), "the external file returned to its original version")
         assertEquals("class ExternalLabels:\n    pass\n", review.text)
-        assertEquals(readTemplateFileRevision(file), review.revision)
+        assertTrue(review.revision != original, "the version must describe the displayed snapshot, not the later path contents")
         assertEquals("ApprovedLabels", review.className)
+        val plan = TemplatePublishPlan(root, "assets", file.toString(), TemplateExportFormat.SPLIT, "authoring",
+            expectedEnumRevision = review.revision, enumClassName = review.className)
+        assertIs<TemplatePublishPolicy.Validation.EnumChanged>(plan.validateBeforeWrite({ root }, { WindowConfig() }))
+    }
+
+    @Test fun `retrying a stale plan shows both formats with the old format only as the default`() {
+        for (previous in TemplateExportFormat.entries) {
+            var shown = false
+            val changed = chooseTemplateExportFormat(previous) { initial ->
+                shown = true
+                assertEquals(if (previous == TemplateExportFormat.PACKED) 1 else 0, initial)
+                if (previous == TemplateExportFormat.PACKED) 0 else 1
+            }
+            assertTrue(shown)
+            assertEquals(if (previous == TemplateExportFormat.PACKED) TemplateExportFormat.SPLIT else TemplateExportFormat.PACKED, changed)
+            assertNull(chooseTemplateExportFormat(previous) { null }, "cancel must not silently reuse the invalid format")
+        }
     }
 
     @Test fun `final validation rejects enum creation deletion or editing after either format was reviewed`() {
@@ -144,7 +166,7 @@ class TemplatePublishFlowTest {
     }
 
     @Test fun `commit probe rejects configuration root or enum changes after staging without replacing old outputs`() {
-        for (scenario in listOf("split moved", "split disabled", "Packed destructive", "Packed new warning", "root", "enum")) {
+        for (scenario in listOf("split moved", "split disabled", "Packed destructive", "Packed new warning", "Packed unknown", "root", "enum")) {
             val root = TestTmp.create("publish-commit-probe").toPath()
             val folder = Files.createDirectories(root.resolve("authoring"))
             assertTrue(ImageIO.write(BufferedImage(20, 12, BufferedImage.TYPE_INT_RGB), "png", folder.resolve("original.png").toFile()))
@@ -163,7 +185,7 @@ class TemplatePublishFlowTest {
             val oldCoco = Files.writeString(assets.resolve("coco_annotations.json"), "old packed annotations")
             val runtime = when (scenario) {
                 "Packed destructive" -> images.resolve("runtime")
-                "Packed new warning" -> root.resolve("other-runtime")
+                "Packed new warning", "Packed unknown" -> root.resolve("other-runtime")
                 else -> assets.resolve("templates")
             }
             Files.createDirectories(runtime)
@@ -171,11 +193,13 @@ class TemplatePublishFlowTest {
             assertTrue(ImageIO.write(BufferedImage(3, 2, BufferedImage.TYPE_INT_RGB), "png", crop.toFile()))
             val cropBytes = Files.readAllBytes(crop)
             var currentRoot = root
-            var config = WindowConfig()
+            var config: WindowConfig? = WindowConfig()
             assertEquals(TemplatePublishPolicy.Validation.Ready, plan.validateBeforeWrite({ currentRoot }, { config }))
-            fun stageDirectory(): Path? = listOf(assets, assets.resolve("templates")).firstNotNullOfOrNull { parent ->
-                if (!Files.isDirectory(parent)) null else Files.list(parent).use { entries ->
-                    entries.filter { it.fileName.toString().startsWith(".ok-toolkit-") }.findFirst().orElse(null)
+            fun stageDirectory(): Path? {
+                val parent = if (format == TemplateExportFormat.SPLIT) assets.resolve("templates") else assets
+                val prefix = if (format == TemplateExportFormat.SPLIT) ".ok-toolkit-split-" else ".ok-toolkit-export-"
+                return if (!Files.isDirectory(parent)) null else Files.list(parent).use { entries ->
+                    entries.filter { it.fileName.toString().startsWith(prefix) }.findFirst().orElse(null)
                 }
             }
             var stagingStarted = false
@@ -189,7 +213,10 @@ class TemplatePublishFlowTest {
                         assertTrue(Files.walk(checkNotNull(stageDirectory())).use { entries ->
                             entries.anyMatch { Files.isRegularFile(it) && it.fileName.toString().endsWith(".png") }
                         }, "the final configuration probe runs after rendering")
-                        plan.requireBeforeCommit({ currentRoot }, { config })
+                        plan.requireBeforeCommit({ currentRoot }, {
+                            if (scenario == "enum") Files.writeString(enumFile, "external enum")
+                            config
+                        })
                     }) { _, _ ->
                     if (!stagingStarted && stageDirectory() != null) {
                         stagingStarted = true
@@ -197,8 +224,9 @@ class TemplatePublishFlowTest {
                             "split moved", "Packed new warning" -> config = WindowConfig(templateFolder = "other-runtime", templateFolderDeclared = true)
                             "split disabled" -> config = WindowConfig(templateFolderDeclared = true)
                             "Packed destructive" -> config = WindowConfig(templateFolder = "assets/images/runtime", templateFolderDeclared = true)
+                            "Packed unknown" -> config = null
                             "root" -> currentRoot = root.resolve("other-project")
-                            "enum" -> Files.writeString(enumFile, "external enum")
+                            "enum" -> Unit // Exercise the UI revision check after the final configuration probe.
                         }
                     }
                 }
@@ -207,6 +235,7 @@ class TemplatePublishFlowTest {
             when (scenario) {
                 "Packed destructive" -> assertIs<TemplatePublishPolicy.Validation.PackedSplitConflict>(error.validation)
                 "Packed new warning" -> assertIs<TemplatePublishPolicy.Validation.ConfirmPacked>(error.validation)
+                "Packed unknown" -> assertEquals(TemplatePublishPolicy.Validation.PackedConfigUnavailable, error.validation)
                 "root" -> assertEquals(TemplatePublishPolicy.Validation.ProjectChanged, error.validation)
                 "enum" -> assertIs<TemplatePublishPolicy.Validation.EnumChanged>(error.validation)
                 else -> assertIs<TemplatePublishPolicy.Validation.SplitUnavailable>(error.validation)

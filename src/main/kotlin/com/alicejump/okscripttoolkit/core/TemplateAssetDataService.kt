@@ -133,6 +133,17 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
 
     private fun savePackedToAssets(targetFolder: String, enumFile: String?, originalEnumRevision: TemplateFileRevision?, enumClassName: String?, beforeCommit: () -> Unit, onProgress: (Int, Int) -> Unit) {
         val targetImagesDir = Paths.get(targetFolder, "images")
+        val enumTarget = enumFile?.let { Paths.get(it) }
+        val physicalImages = resolveTemplatePhysicalPath(targetImagesDir)
+        val enumRelativeInImages = enumTarget?.let(::resolveTemplatePhysicalPath)
+            ?.takeIf { it != physicalImages && it.startsWith(physicalImages) }?.let(physicalImages::relativize)
+        val enumInImages = enumRelativeInImages != null
+        fun requireMovableImages() {
+            require(!enumInImages || !Files.isSymbolicLink(targetImagesDir)) {
+                OkScriptToolkitBundle.message("templateAsset.exportLinkedImagesEnum", targetImagesDir)
+            }
+        }
+        requireMovableImages()
 
         // 1. 只处理有标注的图片
         val annotatedImages = cocoData.images.filter { img ->
@@ -221,6 +232,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         val stagedImagesDir = stagingRoot.resolve("images")
         var enumStagingRoot: Path? = null
         var enumWorkspace: Path? = null
+        var protectedEnum: TemplateFileMove? = null
         var preserveStaging = false
         try {
         Files.createDirectories(stagedImagesDir)
@@ -274,14 +286,11 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         val stagedCoco = stagingRoot.resolve("coco_annotations.json")
         JSON.writerWithDefaultPrettyPrinter().writeValue(stagedCoco.toFile(), serializeCoco(croppedCoco))
 
-        val enumTarget = enumFile?.let { Paths.get(it) }
-        val enumInImages = enumTarget?.toAbsolutePath()?.normalize()
-            ?.startsWith(targetImagesDir.toAbsolutePath().normalize()) == true
         var stagedEnum: Path? = null
         if (enumFile != null) {
             val labels = croppedCoco.categories.map { it.name }.sorted()
             stagedEnum = if (enumInImages) {
-                stagedImagesDir.resolve(targetImagesDir.toAbsolutePath().normalize().relativize(enumTarget!!.toAbsolutePath().normalize()))
+                stagedImagesDir.resolve(enumRelativeInImages!!)
             } else {
                 // enumTarget 可能位于另一卷；临时文件与旧版备份都放到它的父目录。
                 val enumParent = enumTarget!!.toAbsolutePath().normalize().parent
@@ -294,7 +303,6 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         val installedNestedEnumRevision = if (enumInImages && stagedEnum != null) readTemplateFileRevision(stagedEnum) else null
 
         // UI 的进度回调会检查取消；最后一次回调后仍可能在生成 COCO/枚举期间取消。
-        beforeCommit()
         onProgress(completed, total)
 
         // 备份旧产物再逐项替换；任何提交错误都逆序恢复。提交开始后不再检查取消。
@@ -315,9 +323,20 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             val backup = enumStagingRoot!!.resolve("old").resolve(enumTarget.fileName)
             enumWorkspace = prepareTemplateFileWorkspace(enumTarget.toAbsolutePath().parent)
             if (originalEnumRevision != TemplateFileRevision.Missing) probeTemplateFileRestoration(enumTarget, enumWorkspace)
-            moves.add(ExportMove(enumTarget, stagedEnum, backup, protectedFile = TemplateFileMove(
+            protectedEnum = TemplateFileMove(
                 enumTarget, stagedEnum, backup, originalEnumRevision!!, { TemplateEnumRevisionChangedException(enumTarget) },
-            )))
+            )
+            prepareTemplateFileMove(protectedEnum, enumWorkspace)
+            moves.add(ExportMove(enumTarget, stagedEnum, backup, protectedFile = protectedEnum))
+        }
+        for (move in moves) {
+            move.destination.parent?.let { Files.createDirectories(it) }
+            Files.createDirectories(move.backup.parent)
+        }
+        beforeCommit()
+        requireMovableImages()
+        if (enumTarget != null && originalEnumRevision != null) {
+            requireTemplateFileMetadata(enumTarget, originalEnumRevision) { TemplateEnumRevisionChangedException(enumTarget) }
         }
         try {
             for (move in moves) {
@@ -326,17 +345,12 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
                     continue
                 }
                 val movingEnumDirectory = enumInImages && move.destination == targetImagesDir
-                if (movingEnumDirectory) requireEnumRevision(enumTarget!!, originalEnumRevision!!)
-                move.destination.parent?.let { Files.createDirectories(it) }
+                if (movingEnumDirectory) requireTemplateFileMetadata(enumTarget!!, originalEnumRevision!!) { TemplateEnumRevisionChangedException(enumTarget) }
                 if (Files.exists(move.destination)) {
-                    Files.createDirectories(move.backup.parent)
                     Files.move(move.destination, move.backup)
                     move.hadOriginal = true
-                    if (movingEnumDirectory && readTemplateFileRevision(move.backup.resolve(
-                            targetImagesDir.toAbsolutePath().normalize().relativize(enumTarget!!.toAbsolutePath().normalize()),
-                        )) != originalEnumRevision) {
-                        throw TemplateEnumRevisionChangedException(enumTarget!!)
-                    }
+                    if (movingEnumDirectory) requireTemplateFileRevision(move.backup.resolve(enumRelativeInImages!!), originalEnumRevision!!,
+                        { TemplateEnumRevisionChangedException(enumTarget!!) })
                 }
                 Files.move(move.staged, move.destination)
                 move.installed = true
@@ -351,12 +365,12 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
                     }
                     if (move.installed) {
                         Files.move(move.destination, move.staged)
-                        if (enumInImages && move.destination == targetImagesDir &&
-                            readTemplateFileRevision(stagedEnum!!) != installedNestedEnumRevision) {
-                            throw TemplateEnumRevisionChangedException(enumTarget!!)
-                        }
                     }
                     if (move.hadOriginal) Files.move(move.backup, move.destination)
+                    if (move.installed && enumInImages && move.destination == targetImagesDir &&
+                        readTemplateFileRevision(stagedEnum!!) != installedNestedEnumRevision) {
+                        throw TemplateEnumRevisionChangedException(enumTarget!!)
+                    }
                 } catch (rollbackError: Throwable) {
                     rollbackErrors.add(rollbackError.toString())
                 }
@@ -375,13 +389,13 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         for (move in moves) {
             if (move.protectedFile?.hadOriginal == true) enumBackups += move.backup to move.protectedFile.expected
             if (enumInImages && move.destination == targetImagesDir && move.hadOriginal) {
-                enumBackups += move.backup.resolve(targetImagesDir.toAbsolutePath().normalize()
-                    .relativize(enumTarget!!.toAbsolutePath().normalize())) to originalEnumRevision!!
+                enumBackups += move.backup.resolve(enumRelativeInImages!!) to originalEnumRevision!!
             }
         }
         try { verifyTemplateBackups(enumBackups, listOfNotNull(stagingRoot, enumStagingRoot, enumWorkspace)) }
         catch (error: Exception) { preserveStaging = true; throw error }
         } finally {
+            protectedEnum?.let(::discardPreparedTemplateFile)
             // 回滚不完整时保留备份以便人工恢复；清理失败不改变已完成的提交结果。
             if (!preserveStaging) {
                 stagingRoot.toFile().deleteRecursively()

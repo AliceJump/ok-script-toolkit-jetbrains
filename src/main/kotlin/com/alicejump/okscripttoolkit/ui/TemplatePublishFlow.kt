@@ -10,12 +10,14 @@ import com.alicejump.okscripttoolkit.core.TemplateAssetDataService
 import com.alicejump.okscripttoolkit.core.TemplateEnumRevisionChangedException
 import com.alicejump.okscripttoolkit.core.TemplateExportFormat
 import com.alicejump.okscripttoolkit.core.TemplateFileRevision
+import com.alicejump.okscripttoolkit.core.TemplateFileSnapshot
 import com.alicejump.okscripttoolkit.core.TemplatePublishPolicy
 import com.alicejump.okscripttoolkit.core.WindowConfig
 import com.alicejump.okscripttoolkit.core.isPathInsideRoot
 import com.alicejump.okscripttoolkit.core.labelEnumPathInputError
 import com.alicejump.okscripttoolkit.core.normalizeLabelEnumFile
 import com.alicejump.okscripttoolkit.core.readTemplateFileRevision
+import com.alicejump.okscripttoolkit.core.readTemplateFileSnapshot
 import com.alicejump.okscripttoolkit.settings.OkScriptToolkitSettings
 import com.intellij.openapi.components.service
 import com.intellij.openapi.progress.ProgressManager
@@ -23,6 +25,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.ByteBuffer
 
 internal class TemplatePublishValidationException(val validation: TemplatePublishPolicy.Validation) : IllegalStateException(
     OkScriptToolkitBundle.message("templateAsset.exportOptionsChanged"),
@@ -70,12 +73,20 @@ internal data class TemplateEnumReview(val text: String?, val revision: Template
 
 /** Pair the displayed class with the same stable file version that will be required at commit. */
 internal fun readTemplateEnumForReview(file: Path, className: String,
-                                       readText: (Path) -> String = { Files.readString(it) }): TemplateEnumReview {
-    val before = readTemplateFileRevision(file)
-    val text = if (before == TemplateFileRevision.Missing) null else readText(file)
-    if (readTemplateFileRevision(file) != before) throw TemplateEnumRevisionChangedException(file)
-    return TemplateEnumReview(text, before, LabelEnumGuard.writableClassName(className))
+                                       readSnapshot: (Path) -> TemplateFileSnapshot = ::readTemplateFileSnapshot): TemplateEnumReview {
+    val snapshot = readSnapshot(file)
+    val text = if (snapshot.revision == TemplateFileRevision.Missing) null else
+        Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(snapshot.bytes)).toString()
+    return TemplateEnumReview(text, snapshot.revision, LabelEnumGuard.writableClassName(className))
 }
+
+/** Retrying a stale plan must still offer both formats, with the prior selection as the default. */
+internal fun chooseTemplateExportFormat(previous: TemplateExportFormat?, choose: (Int) -> Int?): TemplateExportFormat? =
+    when (choose(if (previous == TemplateExportFormat.PACKED) 1 else 0)) {
+        0 -> TemplateExportFormat.SPLIT
+        1 -> TemplateExportFormat.PACKED
+        else -> null
+    }
 
 private fun templateEnumRevisionMatches(file: Path, expected: TemplateFileRevision?): Boolean =
     expected != null && runCatching { readTemplateFileRevision(file) == expected }.getOrDefault(false)
@@ -97,11 +108,10 @@ internal object TemplatePublishFlow {
             Messages.showWarningDialog(project, AnnotationUiBundle.message("publish.noTemplates"), publishTitle())
             return null
         }
-        val format = resumed?.format ?: run {
-            val formatIndex = ChooseDialog.show(project, message("templateAsset.exportFormatPrompt"), publishTitle(),
-                listOf(message("templateAsset.exportSplit"), message("templateAsset.exportPacked"))) ?: return null
-            if (formatIndex == 0) TemplateExportFormat.SPLIT else TemplateExportFormat.PACKED
-        }
+        val format = chooseTemplateExportFormat(resumed?.format) { initial ->
+            ChooseDialog.show(project, message("templateAsset.exportFormatPrompt"), publishTitle(),
+                listOf(message("templateAsset.exportSplit"), message("templateAsset.exportPacked")), initial)
+        } ?: return null
         var enumPath = if (resumed == null) settings.labelEnumPath() else
             resumed.enumFile?.let { root.relativize(Path.of(it)).toString().replace('\\', '/') }.orEmpty()
         val confirmed = resumed?.confirmedPackedWarnings?.toMutableSet() ?: mutableSetOf()
@@ -275,7 +285,6 @@ internal object TemplatePublishFlow {
 
     private fun confirmPacked(project: Project, warning: TemplatePublishPolicy.PackedWarning): Boolean {
         val text = when (warning) {
-            TemplatePublishPolicy.PackedWarning.UnknownConfig -> message("templateAsset.exportPackedUnknown")
             is TemplatePublishPolicy.PackedWarning.ActiveSplit -> message("templateAsset.exportPackedShadowed", warning.folder)
             is TemplatePublishPolicy.PackedWarning.InvalidSplit -> return false
         }
@@ -301,6 +310,8 @@ internal object TemplatePublishFlow {
                 message("templateAsset.exportPackedInvalid", validation.warning.folder, validation.warning.reason), publishTitle())
             is TemplatePublishPolicy.Validation.PackedSplitConflict -> Messages.showWarningDialog(project,
                 message("templateAsset.exportPackedSplitConflict", validation.folder), publishTitle())
+            TemplatePublishPolicy.Validation.PackedConfigUnavailable -> Messages.showWarningDialog(project,
+                message("templateAsset.exportPackedProbeFailed"), publishTitle())
             is TemplatePublishPolicy.Validation.ConfirmPacked -> Messages.showWarningDialog(project,
                 message("templateAsset.exportOptionsChanged"), publishTitle())
             is TemplatePublishPolicy.Validation.EnumSplitConflict -> Messages.showWarningDialog(project,
