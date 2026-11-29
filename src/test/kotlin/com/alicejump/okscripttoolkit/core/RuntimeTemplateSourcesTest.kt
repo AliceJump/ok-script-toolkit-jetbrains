@@ -178,13 +178,90 @@ class RuntimeTemplateSourcesTest {
         val selected = assertNotNull(RuntimeTemplateSources.originalForSplit(template, listOf(main, custom)))
         assertEquals(root.resolve("ok_tasks/ok_templates/original.png"), selected.imagePath)
         val viewOnly = assertNotNull(RuntimeTemplateSources.originalNavigation(selected.imagePath,
-            listOf(root.resolve("ok_templates/original.png"))))
+            listOf(root.resolve("ok_templates/original.png")), selected.annotationId, selected.sourceAnnotationFile, main))
         assertEquals(selected.imagePath.toAbsolutePath(), viewOnly.image)
         assertNull(viewOnly.annotationIndex, "a custom original must not enter the main project's annotation services")
-        val editable = assertNotNull(RuntimeTemplateSources.originalNavigation(selected.imagePath, listOf(selected.imagePath)))
+        val editable = assertNotNull(RuntimeTemplateSources.originalNavigation(selected.imagePath, listOf(selected.imagePath),
+            selected.annotationId, selected.sourceAnnotationFile, custom))
         assertEquals(0, editable.annotationIndex)
         source(root, x = 7)
         assertNull(RuntimeTemplateSources.originalForSplit(template, listOf(main, custom)))
+    }
+
+    @Test
+    fun `a custom annotation sharing the main image and id remains view only`() {
+        val root = TestTmp.create("runtime-split-shared-image").toPath()
+        val main = source(root, x = 7)
+        val image = root.resolve("ok_templates/original.png")
+        val customFolder = Files.createDirectories(root.resolve("ok_tasks/ok_templates"))
+        val custom = Files.writeString(customFolder.resolve("coco_annotations.json"), """{
+            "images":[{"id":1,"file_name":"../../ok_templates/original.png","width":20,"height":12}],
+            "categories":[{"id":1,"name":"button"}],
+            "annotations":[{"id":1,"image_id":1,"category_id":1,"bbox":[2,3,4,2]}]
+        }""")
+        val folder = root.resolve("assets/templates")
+        val crop = folder.resolve("button_20x12_2_3.png")
+        png(crop, 4, 2)
+        val runtime = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
+        val selected = assertNotNull(RuntimeTemplateSources.originalForSplit(runtime, listOf(main, custom)))
+        assertEquals(image, selected.imagePath)
+        assertEquals(1, selected.annotationId)
+        assertEquals(custom.toRealPath(), selected.sourceAnnotationFile)
+        val viewOnly = assertNotNull(RuntimeTemplateSources.originalNavigation(image, listOf(image),
+            selected.annotationId, selected.sourceAnnotationFile, main))
+        assertNull(viewOnly.annotationIndex, "sharing an image does not make another COCO's annotation editable")
+        assertNull(viewOnly.focusAnnotationId)
+        assertNull(assertNotNull(RuntimeTemplateSources.originalNavigation(image, listOf(image),
+            selected.annotationId, editableAnnotationFile = main)).annotationIndex,
+            "exact focus without source ownership must fail closed")
+
+        Files.delete(crop)
+        png(folder.resolve("button_20x12_7_3.png"), 4, 2)
+        val mainRuntime = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
+        val mainOriginal = assertNotNull(RuntimeTemplateSources.originalForSplit(mainRuntime, listOf(main, custom)))
+        val editable = assertNotNull(RuntimeTemplateSources.originalNavigation(image, listOf(image),
+            mainOriginal.annotationId, mainOriginal.sourceAnnotationFile, main))
+        assertEquals(0, editable.annotationIndex)
+        assertEquals(1, editable.focusAnnotationId)
+        assertEquals(0, assertNotNull(RuntimeTemplateSources.originalNavigation(image, listOf(image))).annotationIndex,
+            "legacy name-only navigation retains its image-based behavior")
+    }
+
+    @Test
+    fun `matching rows in different COCO files remain ambiguous even when they share an image`() {
+        val root = TestTmp.create("runtime-split-shared-image-ambiguity").toPath()
+        val main = source(root)
+        val customFolder = Files.createDirectories(root.resolve("ok_tasks/ok_templates"))
+        val folder = root.resolve("assets/templates")
+        png(folder.resolve("button_20x12_2_3.png"), 4, 2)
+        val runtime = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
+        for (id in listOf(1, 29)) {
+            val custom = Files.writeString(customFolder.resolve("coco_annotations.json"), """{
+                "images":[{"id":1,"file_name":"../../ok_templates/original.png","width":20,"height":12}],
+                "categories":[{"id":1,"name":"button"}],
+                "annotations":[{"id":$id,"image_id":1,"category_id":1,"bbox":[2,3,4,2]}]
+            }""")
+            assertNull(RuntimeTemplateSources.originalForSplit(runtime, listOf(main, custom)),
+                "equal image and geometry cannot identify which COCO owns annotation $id")
+        }
+    }
+
+    @Test
+    fun `aliases of the same authoring COCO retain one editable source`() {
+        val root = TestTmp.create("runtime-split-source-alias").toPath()
+        val authoring = source(root)
+        val alias = runCatching {
+            Files.createSymbolicLink(authoring.resolveSibling("coco_alias.json"), authoring)
+        }.getOrElse { authoring.parent.resolve("../ok_templates/coco_annotations.json") }
+        val folder = root.resolve("assets/templates")
+        png(folder.resolve("button_20x12_2_3.png"), 4, 2)
+        val runtime = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
+        val original = assertNotNull(RuntimeTemplateSources.originalForSplit(runtime, listOf(authoring, alias)))
+        assertEquals(authoring.toRealPath(), original.sourceAnnotationFile)
+        val editable = assertNotNull(RuntimeTemplateSources.originalNavigation(original.imagePath, listOf(original.imagePath),
+            original.annotationId, original.sourceAnnotationFile, alias))
+        assertEquals(0, editable.annotationIndex)
+        assertEquals(1, editable.focusAnnotationId)
     }
 
     @Test

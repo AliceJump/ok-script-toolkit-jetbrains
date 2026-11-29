@@ -14,6 +14,7 @@ internal data class AuthoringResource(
     val imagePath: Path,
     val bbox: IntArray,
     val annotationId: Int? = null,
+    val sourceAnnotationFile: Path? = null,
 ) {
     val expression: String get() = "self.pos.$name" + if (kind == ResourceKind.RECT) ".to_box()" else ""
     val summary: String get() = if (kind == ResourceKind.POINT) "Point · (${bbox[0]}, ${bbox[1]})" else "Box · ${bbox[2]}×${bbox[3]}"
@@ -52,7 +53,8 @@ internal object ResourceAuthoring {
         val runtime = project.service<OkProjectDataService>()
         if (runtime.feature(name)?.referenceGeometry != null) {
             val original = runtime.findOkTemplateCocoEntry(name) ?: return null
-            return AuthoringResource(name, kind, original.imagePath, original.bbox, original.annotationId)
+            return AuthoringResource(name, kind, original.imagePath, original.bbox, original.annotationId,
+                original.sourceAnnotationFile)
         }
         val data = templates(project) ?: return null
         val names = data.data.categories.associate { it.id to it.name }

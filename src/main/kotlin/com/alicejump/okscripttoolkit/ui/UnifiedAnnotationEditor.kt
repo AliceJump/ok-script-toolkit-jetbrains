@@ -75,8 +75,10 @@ internal fun openUnifiedAnnotationEditor(project: Project, images: List<Template
 internal fun openResourceAnnotationEditor(project: Project, kind: ResourceKind, name: String) {
     CompletableFuture.supplyAsync {
         val resource = ResourceAuthoring.find(project, kind, name) ?: return@supplyAsync null
-        val images = ResourceAuthoring.templates(project)?.listImages().orEmpty()
-        val target = RuntimeTemplateSources.originalNavigation(resource.imagePath, images.map { it.file.toPath() }, resource.annotationId)
+        val annotations = ResourceAuthoring.templates(project)
+        val images = annotations?.listImages().orEmpty()
+        val target = RuntimeTemplateSources.originalNavigation(resource.imagePath, images.map { it.file.toPath() },
+            resource.annotationId, resource.sourceAnnotationFile, annotations?.annotationFile)
             ?: return@supplyAsync null
         val original = if (target.annotationIndex == null) {
             LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target.image) ?: return@supplyAsync null

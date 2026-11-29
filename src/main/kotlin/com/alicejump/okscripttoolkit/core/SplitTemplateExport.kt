@@ -23,7 +23,7 @@ internal object TemplateExportLocks {
     fun <T> withResources(target: Path, enumFile: Path? = null, action: () -> T): T {
         val keys = listOfNotNull(target, enumFile).map(::physicalPath).distinct().sortedBy { it.toString() }
         synchronized(active) {
-            val busy = keys.firstOrNull { it in active }
+            val busy = keys.firstOrNull { key -> active.any { held -> key.startsWith(held) || held.startsWith(key) } }
             if (busy != null) error(message("templateAsset.exportBusy", busy))
             active.addAll(keys)
         }

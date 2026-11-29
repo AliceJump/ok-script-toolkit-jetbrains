@@ -36,7 +36,7 @@ class UnifiedAnnotationFocusTest {
         val original = assertNotNull(RuntimeTemplateSources.originalForSplit(runtime, listOf(authoring)))
         assertEquals(29, original.annotationId)
         val navigation = assertNotNull(RuntimeTemplateSources.originalNavigation(
-            original.imagePath, listOf(originalImage), original.annotationId))
+            original.imagePath, listOf(originalImage), original.annotationId, original.sourceAnnotationFile, authoring))
         assertEquals(0, navigation.annotationIndex)
 
         val editorData = parseCocoText(text)

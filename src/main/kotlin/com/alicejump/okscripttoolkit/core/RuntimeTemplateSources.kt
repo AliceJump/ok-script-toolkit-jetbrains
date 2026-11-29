@@ -9,15 +9,33 @@ import javax.imageio.ImageIO
 /** Main-project features win over custom scripts; Split wins over COCO within one source. */
 object RuntimeTemplateSources {
     data class Source(val root: Path, val cocoFiles: List<Path>, val splitFolder: Path?)
-    data class OriginalTemplate(val imagePath: Path, val bbox: IntArray, val annotationId: Int? = null)
+    data class OriginalTemplate(
+        val imagePath: Path,
+        val bbox: IntArray,
+        val annotationId: Int? = null,
+        val sourceAnnotationFile: Path? = null,
+    )
     data class OriginalNavigation(val image: Path, val annotationIndex: Int?, val focusAnnotationId: Int? = null)
 
-    /** Only images owned by the current editor can enter its shared authoring services. */
-    fun originalNavigation(original: Path, editableImages: List<Path>, focusAnnotationId: Int? = null): OriginalNavigation? {
+    /** Exact Split edits require the original image and its source COCO to belong to the current editor. */
+    fun originalNavigation(
+        original: Path,
+        editableImages: List<Path>,
+        focusAnnotationId: Int? = null,
+        sourceAnnotationFile: Path? = null,
+        editableAnnotationFile: Path? = null,
+    ): OriginalNavigation? {
         if (!Files.isRegularFile(original)) return null
         val image = original.toAbsolutePath().normalize()
-        val index = editableImages.indexOfFirst { it.toAbsolutePath().normalize() == image }.takeIf { it >= 0 }
-        return OriginalNavigation(image, index, focusAnnotationId)
+        val ownsAnnotation = focusAnnotationId == null ||
+            (sourceAnnotationFile != null && editableAnnotationFile != null && runCatching {
+                Files.isRegularFile(sourceAnnotationFile) && Files.isRegularFile(editableAnnotationFile) &&
+                    Files.isSameFile(sourceAnnotationFile, editableAnnotationFile)
+            }.getOrDefault(false))
+        val index = if (ownsAnnotation) {
+            editableImages.indexOfFirst { it.toAbsolutePath().normalize() == image }.takeIf { it >= 0 }
+        } else null
+        return OriginalNavigation(image, index, focusAnnotationId.takeIf { index != null })
     }
 
     fun resolve(root: Path, cocoFiles: List<Path>, folder: String?, folderDeclared: Boolean, preferredCoco: Path? = null): List<Source> {
@@ -94,6 +112,7 @@ object RuntimeTemplateSources {
         if (!Files.isRegularFile(file)) return emptyList()
         return runCatching {
             val data = ObjectMapper().readTree(file.toFile())
+            val sourceAnnotationFile = if (useSplitGeometry) file.toRealPath() else null
             val images = data.path("images").associate { it.path("id").asInt() to it.path("file_name").asText() }
             val categories = data.path("categories").associate { it.path("id").asInt() to it.path("name").asText() }
             val result = mutableListOf<FeatureTemplate>()
@@ -118,7 +137,7 @@ object RuntimeTemplateSources {
                 }
                 val annotationId = annotation.path("id").takeIf { it.isIntegralNumber && it.canConvertToInt() }?.asInt()
                 result += FeatureTemplate(name, file.parent.resolve(image).normalize(), bbox, bbox[2], bbox[3], sourceRoot,
-                    sourceAnnotationId = annotationId)
+                    sourceAnnotationId = annotationId, sourceAnnotationFile = sourceAnnotationFile)
             }
             result
         }.getOrDefault(emptyList())
@@ -136,7 +155,7 @@ object RuntimeTemplateSources {
         val geometry = feature.referenceGeometry ?: return null
         val candidates = authoringFiles.flatMap { file -> cocoEntries(file, file.parent, useSplitGeometry = true) }
             .filter { it.name == feature.name && Files.isRegularFile(it.imagePath) }
-            .distinctBy { it.imagePath.toAbsolutePath().normalize() to it.bbox.toList() }
+            .distinctBy { Triple(it.sourceAnnotationFile, it.imagePath.toAbsolutePath().normalize(), it.bbox.toList()) }
         val matches = candidates.filter { candidate ->
                 candidate.bbox.contentEquals(intArrayOf(geometry.x, geometry.y, feature.width, feature.height)) &&
                     runCatching {
@@ -157,7 +176,8 @@ object RuntimeTemplateSources {
         return matches.singleOrNull()?.let {
             // The editor must select this exact source row, even when another row shares its name.
             val annotationId = it.sourceAnnotationId ?: return null
-            OriginalTemplate(it.imagePath, it.bbox, annotationId)
+            val annotationFile = it.sourceAnnotationFile ?: return null
+            OriginalTemplate(it.imagePath, it.bbox, annotationId, annotationFile)
         }
     }
 }

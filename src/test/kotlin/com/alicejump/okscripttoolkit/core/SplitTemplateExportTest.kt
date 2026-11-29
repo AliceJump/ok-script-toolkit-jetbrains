@@ -240,6 +240,59 @@ class SplitTemplateExportTest {
     }
 
     @Test
+    fun `target and nested enum conflicts work in both orders without locking similar prefixes`() {
+        for (parentFirst in listOf(true, false)) {
+            val f = fixture()
+            val customTarget = f.root.resolve("ok_tasks/assets")
+            val nestedEnum = Files.createDirectories(f.assets.resolve("images")).resolve("NestedLabels.py")
+            Files.writeString(nestedEnum, "old nested enum")
+            val packedEnum = f.root.resolve("packed/Labels.py")
+            val project = Proxy.newProxyInstance(Project::class.java.classLoader, arrayOf(Project::class.java)) { _, _, _ -> null } as Project
+            val service = TemplateAssetDataService(project).also { it.load(f.root.toString(), "ok_templates") }
+            val entered = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val progress: (Int, Int) -> Unit = { _, _ ->
+                entered.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
+                error("injected ancestor export failure")
+            }
+            val running = CompletableFuture.supplyAsync {
+                runCatching {
+                    if (parentFirst) service.saveToAssets(f.assets.toString(), true, packedEnum.toString(), TemplateExportFormat.PACKED, progress)
+                    else SplitTemplateExport.export(f.data, f.source, customTarget, enumFile = nestedEnum,
+                        writeEnum = { _, _ -> error("the owner fails before generating its enum") }, onProgress = progress)
+                }.exceptionOrNull()
+            }
+            try {
+                assertTrue(entered.await(10, TimeUnit.SECONDS))
+                assertFailsWith<IllegalStateException> {
+                    if (parentFirst) SplitTemplateExport.export(f.data, f.source, customTarget, enumFile = nestedEnum,
+                        writeEnum = { _, _ -> error("a rejected export must not write") })
+                    else service.saveToAssets(f.assets.toString(), true, packedEnum.toString(), TemplateExportFormat.PACKED) { _, _ -> }
+                }
+                val independentTarget = if (parentFirst) customTarget else f.root.resolve("assets2")
+                val independentEnum = if (parentFirst) f.root.resolve("independent/Labels.py") else packedEnum
+                SplitTemplateExport.export(f.data, f.source, independentTarget, enumFile = independentEnum,
+                    writeEnum = { file, _ -> Files.writeString(file, "independent enum") })
+                assertEquals("independent enum", Files.readString(independentEnum), "rejected groups must not retain any target or enum lock")
+                val prefixTarget = f.root.resolve("assets2")
+                val prefixEnum = prefixTarget.resolve("Labels.py")
+                SplitTemplateExport.export(f.data, f.source, prefixTarget, enumFile = prefixEnum,
+                    writeEnum = { file, _ -> Files.writeString(file, "similar prefix enum") })
+                assertEquals("similar prefix enum", Files.readString(prefixEnum), "assets2 must not be treated as a child of assets")
+                assertEquals("old nested enum", Files.readString(nestedEnum))
+            } finally {
+                resume.countDown()
+                assertEquals("injected ancestor export failure", running.get(10, TimeUnit.SECONDS)?.message)
+            }
+            SplitTemplateExport.export(f.data, f.source, customTarget, enumFile = nestedEnum,
+                writeEnum = { file, _ -> Files.writeString(file, "recovered nested enum") })
+            assertEquals("recovered nested enum", Files.readString(nestedEnum), "failure must release both ancestor and descendant resources")
+            TemplateExportLocks.withResources(f.assets, packedEnum) { Unit }
+        }
+    }
+
+    @Test
     fun `enum cannot go inside templates or source authoring and overlapping output is refused`() {
         val f = fixture()
         for (file in listOf(f.assets.resolve("templates/LabelEnum.py"), f.source.resolve("LabelEnum.py"))) {

@@ -121,6 +121,8 @@ data class CocoAnnotationEdit(
     val boxes: List<Pair<String, IntArray>>,
 )
 
+data class CocoAnnotationSnapshot(val data: CocoData, val revision: String?)
+
 data class TemplateImage(
     val name: String,
     val file: File,
@@ -301,6 +303,10 @@ open class CocoAnnotationData(
     fun save(): Boolean = writeCoco(cocoData)
 
     protected fun copyCoco(): CocoData = parseCoco(serializeCoco(cocoData))
+
+    /** Capture the in-memory content and its accepted revision together, without rereading disk. */
+    @Synchronized
+    fun annotationSnapshot(): CocoAnnotationSnapshot = CocoAnnotationSnapshot(copyCoco(), revision)
 
     /** 所有编辑作为一次写盘提交；失败时不改动服务中的 COCO 状态。 */
     @Synchronized
