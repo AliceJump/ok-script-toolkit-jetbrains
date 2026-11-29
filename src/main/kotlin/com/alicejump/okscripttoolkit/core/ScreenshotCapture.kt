@@ -138,7 +138,7 @@ class ScreenshotCapture(private val project: Project) {
         }
     }
 
-    private fun windowConfigFromProbe(node: JsonNode): WindowConfig? {
+    internal fun windowConfigFromProbe(node: JsonNode): WindowConfig? {
         if (!node.path("ok").asBoolean(false)) return null
         return WindowConfig(
             exe = node.path("exe")?.let { n ->
@@ -157,6 +157,7 @@ class ScreenshotCapture(private val project: Project) {
             templateFolder = node.path("template_folder")
                 ?.takeIf { it.isTextual }?.asText(),
             templateFolderDeclared = node.path("template_folder_declared").asBoolean(false),
+            templateFolderResolved = node.path("template_folder_resolved").asBoolean(true),
             labelEnumRelativePath = node.path("label_enum_relative_path")
                 ?.takeIf { it.isTextual && it.asText().isNotBlank() }?.asText(),
         ).also { LOG.info("Detected window config: ${it.describe()}") }
@@ -303,6 +304,8 @@ data class WindowConfig(
     val templateFolder: String? = null,
     val templateFolderDeclared: Boolean = false,
     val labelEnumRelativePath: String? = null,
+    /** False means the static probe could not determine the main Split source, not that it is disabled. */
+    val templateFolderResolved: Boolean = true,
 ) {
     fun describe(): String = listOfNotNull(
         exe?.takeIf { it.isNotEmpty() }?.let { "exe: ${it.joinToString(", ")}" },

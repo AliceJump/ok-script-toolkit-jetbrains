@@ -132,6 +132,40 @@ class RuntimeTemplateSourcesTest {
     }
 
     @Test
+    fun `an unresolved main source reports a diagnostic without loading defaults or losing COCO and custom`() {
+        val root = TestTmp.create("runtime-unresolved-main").toPath()
+        val coco = source(root)
+        val defaultCrop = root.resolve("assets/templates/button_20x12_2_3.png")
+        png(defaultCrop, 4, 2)
+        png(defaultCrop.resolveSibling("default_only_20x12_2_3.png"), 4, 2)
+        val customCrop = root.resolve("ok_tasks/assets/templates/custom_only_20x12_2_3.png")
+        png(customCrop, 4, 2)
+        for (declared in listOf(false, true)) {
+            val sources = RuntimeTemplateSources.resolve(root, listOf(coco), null, declared, folderResolved = false)
+            assertNull(sources[0].splitFolder)
+            val diagnostics = mutableListOf<Pair<Path, Throwable>>()
+            val features = RuntimeTemplateSources.load(sources) { path, error -> diagnostics += path to error }
+            assertEquals(root.resolve("ok_templates/original.png"), features.getValue("button").imagePath)
+            assertNull(features.getValue("button").referenceGeometry)
+            assertFalse("default_only" in features)
+            assertEquals(customCrop, features.getValue("custom_only").imagePath)
+            assertEquals(root, diagnostics.single().first)
+            assertTrue(diagnostics.single().second.message.orEmpty().contains("config.py"))
+        }
+        val omitted = RuntimeTemplateSources.resolve(root, listOf(coco), null, false)
+        assertEquals(defaultCrop, RuntimeTemplateSources.load(omitted).getValue("button").imagePath)
+        for (disabled in listOf(null, "")) {
+            val diagnostics = mutableListOf<Throwable>()
+            val features = RuntimeTemplateSources.load(RuntimeTemplateSources.resolve(root, listOf(coco), disabled, true)) {
+                    _, error -> diagnostics += error
+            }
+            assertEquals(root.resolve("ok_templates/original.png"), features.getValue("button").imagePath)
+            assertEquals(customCrop, features.getValue("custom_only").imagePath)
+            assertTrue(diagnostics.isEmpty(), "a resolved disabled source is not a configuration error")
+        }
+    }
+
+    @Test
     fun `legacy original lookup retains the first matching annotation`() {
         val root = TestTmp.create("runtime-packed-origin").toPath()
         val authoring = source(root)

@@ -8,8 +8,10 @@ import com.alicejump.okscripttoolkit.core.PositionResource
 import com.alicejump.okscripttoolkit.core.TemplateExportFormat
 import com.alicejump.okscripttoolkit.core.TemplatePublishPolicy
 import com.alicejump.okscripttoolkit.core.WindowConfig
+import java.awt.image.BufferedImage
 import java.nio.file.Files
 import java.nio.file.Path
+import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -319,7 +321,7 @@ class PositionPublishFinalGuardTest {
 
     @Test
     fun `fresh configuration after collection rejects changed sources and failed probes before any position write`() {
-        for (format in PositionPublisherService.Format.entries) for (change in listOf("colliding", "safe", "disabled", "unknown")) {
+        for (format in PositionPublisherService.Format.entries) for (change in listOf("colliding", "safe", "disabled", "unknown", "unresolved")) {
             val root = TestTmp.create("combined-collect-config").toPath()
             val configFile = Files.writeString(root.resolve("config.py"), "# configuration can depend on imported modules or the environment\n")
             val configText = Files.readString(configFile)
@@ -339,6 +341,7 @@ class PositionPublishFinalGuardTest {
                             "colliding" -> WindowConfig(templateFolder = "generated", templateFolderDeclared = true)
                             "safe" -> WindowConfig(templateFolder = "another-source", templateFolderDeclared = true)
                             "disabled" -> WindowConfig(templateFolderDeclared = true)
+                            "unresolved" -> WindowConfig(title = "Game", cocoFeatureJson = "features.json", templateFolderResolved = false)
                             else -> null
                         }
                         positions()
@@ -350,7 +353,7 @@ class PositionPublishFinalGuardTest {
                         }, actual) { holder.covers(selected) })
                     }
                 }
-                assertEquals(if (change == "unknown") TemplatePublishPolicy.Validation.PositionConfigUnavailable
+                assertEquals(if (change in listOf("unknown", "unresolved")) TemplatePublishPolicy.Validation.PositionConfigUnavailable
                     else TemplatePublishPolicy.Validation.PositionOutputsChanged, error.validation)
                 assertEquals(1, collections)
                 assertEquals(1, probes)
@@ -391,6 +394,119 @@ class PositionPublishFinalGuardTest {
             assertEquals(2, probes)
             assertEquals(1, confirmations)
             positionPlan.outputFiles().forEach { assertEquals("manual position content", Files.readString(it)) }
+        }
+    }
+
+    @Test
+    fun `Packed source warnings are rechecked after collect and probe before either position format writes`() {
+        for (format in PositionPublisherService.Format.entries) for (targetName in listOf("assets", "ok_tasks/assets"))
+            for (duringProbe in listOf(false, true)) for (state in listOf("new", "invalid", "confirmed")) {
+                val root = TestTmp.create("combined-packed-final-warning").toPath()
+                val folder = root.resolve(targetName).resolve("templates")
+                fun addCrop(name: String) {
+                    Files.createDirectories(folder)
+                    assertTrue(ImageIO.write(BufferedImage(4, 2, BufferedImage.TYPE_INT_RGB), "png",
+                        folder.resolve("${name}_20x12_2_3.png").toFile()))
+                }
+                var selected = template(root).copy(targetName = targetName)
+                if (state == "confirmed") {
+                    addCrop("approved")
+                    selected = selected.copy(confirmedPackedWarnings = setOf(TemplatePublishPolicy.PackedWarning.ActiveSplit(folder)))
+                }
+                val positionPlan = PositionPublishPlan(format,
+                    if (format == PositionPublisherService.Format.JSON) "generated/positions.json" else "generated", root)
+                selected = approve(selected, positionPlan.outputFiles())
+                fun changeSource() {
+                    if (state == "invalid") {
+                        Files.createDirectories(folder)
+                        Files.writeString(folder.resolve("unexpected.json"), "{}")
+                    } else addCrop("new_crop")
+                }
+                val holder = TemplatePublishReservationHolder()
+                var collections = 0
+                var probes = 0
+                var validation: TemplatePublishPolicy.Validation? = null
+                try {
+                    holder.reserve(selected)
+                    fun publish() = ConfigurablePositionPublisher.publish(format, positionPlan.target, false, {
+                        collections++
+                        if (!duringProbe) changeSource()
+                        positions()
+                    }, { root }) { actual ->
+                        validation = selected.validatePositionWrite({ root }, {
+                            probes++
+                            if (duringProbe) changeSource()
+                            WindowConfig()
+                        }, actual) { holder.covers(selected) }
+                        requireReady(checkNotNull(validation))
+                    }
+                    if (state == "confirmed") {
+                        assertEquals(positionPlan.outputFiles(), publish().written,
+                            "the same already-approved physical Split source must not ask again")
+                        assertEquals(TemplatePublishPolicy.Validation.Ready, validation)
+                    } else {
+                        assertFailsWith<TemplatePublishValidationException> { publish() }
+                        if (state == "new") assertIs<TemplatePublishPolicy.Validation.ConfirmPacked>(validation)
+                        else assertIs<TemplatePublishPolicy.Validation.InvalidPackedSource>(validation)
+                        positionPlan.outputFiles().forEach { assertFalse(Files.exists(it)) }
+                    }
+                    assertEquals(1, collections)
+                    assertEquals(1, probes)
+                } finally { holder.close() }
+            }
+    }
+
+    @Test
+    fun `handwritten position files created by the final probe require confirmation before any output is replaced`() {
+        for (format in PositionPublisherService.Format.entries) {
+            val createdNames = if (format == PositionPublisherService.Format.JSON) listOf("positions.json")
+                else listOf("ScreenRatio.py", "PositionMap.py")
+            for (createdName in createdNames) for (accept in listOf(false, true)) {
+                val root = TestTmp.create("combined-probe-manual-file").toPath()
+                val positionPlan = PositionPublishPlan(format,
+                    if (format == PositionPublisherService.Format.JSON) "generated/positions.json" else "generated", root)
+                val selected = approve(template(root), positionPlan.outputFiles())
+                val created = root.resolve("generated").resolve(createdName)
+                val holder = TemplatePublishReservationHolder()
+                var probes = 0
+                var collections = 0
+                var confirmations = 0
+                try {
+                    holder.reserve(selected)
+                    val result = publishPositionsWithConfirmation({ true }, { overwrite ->
+                        ConfigurablePositionPublisher.publish(format, positionPlan.target, overwrite,
+                            { collections++; positions() }, { root }) { actual ->
+                            requireReady(selected.validatePositionWrite({ root }, {
+                                probes++
+                                if (probes == 1) {
+                                    Files.createDirectories(created.parent)
+                                    Files.writeString(created, "manual content created during probe")
+                                }
+                                WindowConfig()
+                            }, actual) { holder.covers(selected) })
+                        }
+                    }, { it.conflicts.isNotEmpty() }, { conflict ->
+                        confirmations++
+                        assertEquals(listOf(created), conflict.conflicts)
+                        assertTrue(conflict.written.isEmpty())
+                        assertEquals("manual content created during probe", Files.readString(created))
+                        positionPlan.outputFiles().filter { it != created }.forEach { assertFalse(Files.exists(it)) }
+                        accept
+                    })
+                    assertEquals(1, confirmations)
+                    assertEquals(if (accept) 2 else 1, probes)
+                    assertEquals(probes, collections, "each attempt writes exactly the data it collected before its probe")
+                    if (accept) {
+                        assertEquals(positionPlan.outputFiles(), checkNotNull(result).written)
+                        assertTrue(result.conflicts.isEmpty())
+                        assertFalse(Files.readString(created).contains("manual content"))
+                    } else {
+                        assertNull(result)
+                        assertEquals("manual content created during probe", Files.readString(created))
+                        positionPlan.outputFiles().filter { it != created }.forEach { assertFalse(Files.exists(it)) }
+                    }
+                } finally { holder.close() }
+            }
         }
     }
 }

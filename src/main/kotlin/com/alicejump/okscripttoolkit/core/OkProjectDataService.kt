@@ -253,7 +253,7 @@ class OkProjectDataService(private val project: Project) {
         val files = cocoFeatureFiles()
         val config = probedWindow?.takeIf { it.first == root.toString() }?.second
         return RuntimeTemplateSources.resolve(root, files, config?.templateFolder, config?.templateFolderDeclared == true,
-            cocoFeaturePlan().preferred)
+            cocoFeaturePlan().preferred, folderResolved = config?.templateFolderResolved != false)
     }
 
     fun splitTemplateFolders(): List<Path> {

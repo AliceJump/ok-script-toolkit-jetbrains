@@ -37,9 +37,9 @@ internal object TemplatePublishPolicy {
     fun validate(root: Path, targetName: String, format: TemplateExportFormat, config: WindowConfig?,
                  confirmed: Set<PackedWarning> = emptySet(), enumFile: Path? = null,
                  inspectLink: (Path, Path) -> Path? = { file, directory -> templatePathLinkInside(file, directory) }): Validation {
-        if (format == TemplateExportFormat.PACKED && config == null) return Validation.PackedConfigUnavailable
+        if (format == TemplateExportFormat.PACKED && config?.templateFolderResolved != true) return Validation.PackedConfigUnavailable
         if (enumFile != null) {
-            if (config == null) return Validation.EnumConfigUnavailable
+            if (config?.templateFolderResolved != true) return Validation.EnumConfigUnavailable
             if (!isPathInsideRoot(root.toString(), enumFile.toString())) return Validation.InvalidEnumPath(enumFile)
             try {
                 val enumPath = physicalPath(enumFile)
@@ -60,7 +60,10 @@ internal object TemplatePublishPolicy {
                 val split = outputPath(folder)
                 for (name in listOf("images", "coco_annotations.json")) {
                     val output = outputPath(root.resolve(targetName).resolve(name))
-                    if (overlap(output, split) || inspectLink(folder, output.physical) != null)
+                    // Packed moves this leaf entry, even when it is a link to a different directory.
+                    val replacedEntry = physicalPath(output.file.parent).resolve(output.file.fileName)
+                    if (overlap(output, split) || inspectLink(folder, output.physical) != null ||
+                        (replacedEntry != output.physical && inspectLink(folder, replacedEntry) != null))
                         return Validation.PackedSplitConflict(folder)
                 }
             } catch (error: Exception) {
@@ -92,7 +95,7 @@ internal object TemplatePublishPolicy {
     fun validatePositionPaths(root: Path, files: List<OutputPath>, config: WindowConfig?,
                               templateOutputs: List<Path>): Validation {
         if (files.isEmpty()) return Validation.Ready
-        if (config == null) return Validation.PositionConfigUnavailable
+        if (config?.templateFolderResolved != true) return Validation.PositionConfigUnavailable
         return validatePositionPaths(files, protectedSplitFolders(root, config), templateOutputs)
     }
 
@@ -136,7 +139,7 @@ internal object TemplatePublishPolicy {
         }
 
     fun protectedSplitFolders(root: Path, config: WindowConfig?): List<Path> = listOfNotNull(
-        if (config == null) root.resolve("assets/templates") else splitFolder(root, "assets", config),
+        splitFolder(root, "assets", config),
         splitFolder(root, "ok_tasks/assets", config),
     )
 
@@ -148,11 +151,11 @@ internal object TemplatePublishPolicy {
     }
 
     fun unknownConfig(targetName: String, config: WindowConfig?): Boolean =
-        targetName != "ok_tasks/assets" && config == null
+        targetName != "ok_tasks/assets" && config?.templateFolderResolved != true
 
     fun splitFolder(root: Path, targetName: String, config: WindowConfig?): Path? {
         if (targetName == "ok_tasks/assets") return root.resolve("ok_tasks/assets/templates")
-        if (config == null) return null
+        if (config?.templateFolderResolved != true) return null
         val sources = RuntimeTemplateSources.resolve(root, emptyList(), config.templateFolder,
             config.templateFolderDeclared)
         return sources[0].splitFolder

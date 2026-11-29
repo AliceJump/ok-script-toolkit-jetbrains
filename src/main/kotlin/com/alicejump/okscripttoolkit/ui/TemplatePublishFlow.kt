@@ -66,7 +66,7 @@ internal data class TemplatePublishPlan(
         if (approvedPositionOutputs.isNotEmpty() && resolvedPositions != approvedPositionOutputs)
             return TemplatePublishPolicy.Validation.PositionOutputsChanged
         val currentSources = TemplatePublishPolicy.protectedSplitFolders(root, config)
-        if (approvedPositionOutputs.isNotEmpty() && config != null && currentSources != approvedSplitFolders)
+        if (approvedPositionOutputs.isNotEmpty() && config?.templateFolderResolved == true && currentSources != approvedSplitFolders)
             return TemplatePublishPolicy.Validation.PositionOutputsChanged
         val enumPath = enumFile?.let(Path::of)
         val positionValidation = TemplatePublishPolicy.validatePositionPaths(root, resolvedPositions, config, templateOutputs())
@@ -91,10 +91,13 @@ internal data class TemplatePublishPlan(
         if (reuseFor(currentRoot()) == null) return TemplatePublishPolicy.Validation.ProjectChanged
         val config = readConfig()
         if (reuseFor(currentRoot()) == null) return TemplatePublishPolicy.Validation.ProjectChanged
-        if (config == null) return TemplatePublishPolicy.Validation.PositionConfigUnavailable
+        if (config == null || !config.templateFolderResolved) return TemplatePublishPolicy.Validation.PositionConfigUnavailable
         val currentSources = TemplatePublishPolicy.protectedSplitFolders(root, config)
         if (currentSources != approvedSplitFolders) return TemplatePublishPolicy.Validation.PositionOutputsChanged
         val enumPath = enumFile?.let(Path::of)
+        // Strict Packed source validation can decode images; finish it before the final short guards.
+        val templateValidation = TemplatePublishPolicy.validate(root, targetName, format, config, confirmedPackedWarnings, enumPath)
+        if (templateValidation != TemplatePublishPolicy.Validation.Ready) return templateValidation
         if (enumPath != null && !templateEnumRevisionMatches(enumPath, expectedEnumRevision, enumPhysicalPath))
             return TemplatePublishPolicy.Validation.EnumChanged(enumPath)
         if (!runCatching { TemplatePublishPolicy.outputPathsMatch(approvedPositionOutputs, actualFiles) && reservationCovers() }.getOrDefault(false))

@@ -70,6 +70,36 @@ class TemplatePublishPolicyTest {
     }
 
     @Test
+    fun `unresolved template paths block dependent publications instead of assuming a default source`() {
+        val root = TestTmp.create("template-unresolved-source").toPath()
+        val unknown = WindowConfig(templateFolderDeclared = true, templateFolderResolved = false)
+        assertNull(TemplatePublishPolicy.splitFolder(root, "assets", unknown))
+        assertEquals(listOf(root.resolve("ok_tasks/assets/templates")), TemplatePublishPolicy.protectedSplitFolders(root, unknown))
+        assertEquals(listOf(root.resolve("ok_tasks/assets/templates")), TemplatePublishPolicy.protectedSplitFolders(root, null))
+        for (target in listOf("assets", "ok_tasks/assets")) {
+            assertEquals(TemplatePublishPolicy.Validation.PackedConfigUnavailable,
+                TemplatePublishPolicy.validate(root, target, TemplateExportFormat.PACKED, unknown))
+            assertEquals(TemplatePublishPolicy.Validation.EnumConfigUnavailable,
+                TemplatePublishPolicy.validate(root, target, TemplateExportFormat.SPLIT, unknown,
+                    enumFile = root.resolve("reviewed/Labels.py")))
+        }
+        assertEquals(TemplatePublishPolicy.Validation.SplitUnavailable(null, unknownConfig = true),
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.SPLIT, unknown))
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validate(root, "ok_tasks/assets", TemplateExportFormat.SPLIT, unknown))
+        assertEquals(TemplatePublishPolicy.Validation.PositionConfigUnavailable,
+            TemplatePublishPolicy.validatePositionOutputs(root, listOf(root.resolve("generated/positions.json")), unknown))
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validatePositionOutputs(root, emptyList(), unknown))
+
+        assertEquals(root.resolve("assets/templates"), TemplatePublishPolicy.splitFolder(root, "assets", WindowConfig()),
+            "an absent declaration is resolved and retains the framework default")
+        val disabled = WindowConfig(templateFolderDeclared = true)
+        assertNull(TemplatePublishPolicy.splitFolder(root, "assets", disabled))
+        assertFalse(TemplatePublishPolicy.unknownConfig("assets", disabled), "explicit None is resolved, not unknown")
+    }
+
+    @Test
     fun `combined position files cannot overlap either active Split source and unknown config blocks the group`() {
         val root = TestTmp.create("template-position-source-conflict").toPath()
         for (source in listOf("assets/templates", "ok_tasks/assets/templates")) {
@@ -347,6 +377,35 @@ class TemplatePublishPolicyTest {
             }
             assertTrue(Files.isSymbolicLink(source))
             assertTrue(Files.isRegularFile(safe.resolve("button_20x12_2_3.png")))
+        }
+    }
+
+    @Test
+    fun `Packed protects the replaced link entry in a multi hop source path with parent traversal`() {
+        for (target in listOf("assets", "ok_tasks/assets")) for (name in listOf("images", "coco_annotations.json")) {
+            val root = TestTmp.create("template-packed-replaced-link-entry").toPath()
+            val pages = Files.createDirectories(root.resolve("store/pages"))
+            val source = Files.createDirectories(root.resolve("store/templates"))
+            val crop = source.resolve("button_20x12_2_3.png")
+            png(crop)
+            val original = Files.readAllBytes(crop)
+            val destination = Files.createDirectories(root.resolve(target))
+            val replaced = TestFileLinks.createSymbolicLink(destination.resolve(name), pages)
+            val hop = TestFileLinks.createSymbolicLink(root.resolve("source-hop"), replaced.resolve("../templates"))
+            val runtime = TestFileLinks.createSymbolicLink(root.resolve("runtime"), hop)
+            assertEquals(source.toRealPath(), runtime.toRealPath(), "the source depends on the linked leaf before resolving ..")
+            val accepted = setOf(TemplatePublishPolicy.PackedWarning.ActiveSplit(source))
+            val rejected = assertIs<TemplatePublishPolicy.Validation.PackedSplitConflict>(
+                TemplatePublishPolicy.validate(root, target, TemplateExportFormat.PACKED,
+                    WindowConfig(templateFolder = "runtime", templateFolderDeclared = true), accepted))
+            assertEquals(runtime, rejected.folder)
+            assertEquals(TemplatePublishPolicy.Validation.Ready,
+                TemplatePublishPolicy.validate(root, target, TemplateExportFormat.PACKED,
+                    WindowConfig(templateFolder = source.toString(), templateFolderDeclared = true), accepted),
+                "a direct source does not depend on the entry Packed replaces")
+            assertTrue(Files.isSymbolicLink(replaced))
+            assertEquals(pages.toRealPath(), replaced.toRealPath())
+            assertTrue(original.contentEquals(Files.readAllBytes(crop)))
         }
     }
 

@@ -204,6 +204,9 @@ object ConfigurablePositionPublisher {
                     return PositionPublisherService.Result(conflicts = listOf(target))
                 }
                 beforeWrite(listOf(target))
+                if (jsonTargetRequiresOverwriteConfirmation(relativeTarget, Files.isRegularFile(target)) && !overwriteHandwritten) {
+                    return PositionPublisherService.Result(conflicts = listOf(target))
+                }
                 if (!writeAnnotationText(target, PositionResource.serializeJson(published))) {
                     PositionPublisherService.Result(errors = listOf("write"))
                 } else {
@@ -218,16 +221,21 @@ object ConfigurablePositionPublisher {
                     ?: return PositionPublisherService.Result(errors = listOf("outside"))
                 val map = pathInsideRoot(root, directory.resolve("PositionMap.py"))
                     ?: return PositionPublisherService.Result(errors = listOf("outside"))
-                val conflicts = listOf(screen, map).filter {
+                fun handwrittenFiles() = listOf(screen, map).filter {
                     Files.isRegularFile(it) && !runCatching {
                         Files.readString(it).startsWith(PositionResource.GENERATED_MARKER)
                     }.getOrDefault(false)
                 }
+                val conflicts = handwrittenFiles()
                 if (conflicts.isNotEmpty() && !overwriteHandwritten) {
                     return PositionPublisherService.Result(conflicts = conflicts)
                 }
 
                 beforeWrite(listOf(screen, map))
+                val finalConflicts = handwrittenFiles()
+                if (finalConflicts.isNotEmpty() && !overwriteHandwritten) {
+                    return PositionPublisherService.Result(conflicts = finalConflicts)
+                }
                 val transaction = ResourceFileTransaction.capture(listOf(screen, map))
                     ?: return PositionPublisherService.Result(errors = listOf("backup"))
                 if (!writeAnnotationText(screen, PositionResource.serializeScreenRatioPython())) {

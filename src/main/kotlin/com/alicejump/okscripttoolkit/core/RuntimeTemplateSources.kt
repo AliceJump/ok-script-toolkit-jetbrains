@@ -16,7 +16,7 @@ import javax.imageio.stream.ImageInputStream
 
 /** Main-project features win over custom scripts; Split wins over COCO within one source. */
 object RuntimeTemplateSources {
-    data class Source(val root: Path, val cocoFiles: List<Path>, val splitFolder: Path?)
+    data class Source(val root: Path, val cocoFiles: List<Path>, val splitFolder: Path?, val splitFolderResolved: Boolean = true)
     data class OriginalTemplate(
         val imagePath: Path,
         val bbox: IntArray,
@@ -46,15 +46,17 @@ object RuntimeTemplateSources {
         return OriginalNavigation(image, index, focusAnnotationId.takeIf { index != null })
     }
 
-    fun resolve(root: Path, cocoFiles: List<Path>, folder: String?, folderDeclared: Boolean, preferredCoco: Path? = null): List<Source> {
+    fun resolve(root: Path, cocoFiles: List<Path>, folder: String?, folderDeclared: Boolean, preferredCoco: Path? = null,
+                folderResolved: Boolean = true): List<Source> {
         val customRoot = root.resolve("ok_tasks")
         val customCoco = customRoot.resolve("assets/coco_annotations.json")
-        val mainFolder = if (folderDeclared && folder.isNullOrEmpty()) null else root.resolve(folder ?: "assets/templates").normalize()
+        val mainFolder = if (!folderResolved || (folderDeclared && folder.isNullOrEmpty())) null
+            else root.resolve(folder ?: "assets/templates").normalize()
         return listOf(
             Source(root, cocoFiles.filter {
                 it.toAbsolutePath().normalize() != customCoco.toAbsolutePath().normalize() ||
                     it.toAbsolutePath().normalize() == preferredCoco?.toAbsolutePath()?.normalize()
-            }, mainFolder),
+            }, mainFolder, folderResolved),
             Source(customRoot, listOf(customCoco), customRoot.resolve("assets/templates")),
         )
     }
@@ -64,7 +66,9 @@ object RuntimeTemplateSources {
         for (source in sources) {
             val local = linkedMapOf<String, FeatureTemplate>()
             for (file in source.cocoFiles) local.putAll(loadCoco(file, source.root))
-            source.splitFolder?.let { folder ->
+            if (!source.splitFolderResolved) onError(source.root,
+                IllegalStateException(OkScriptToolkitBundle.message("templateAsset.splitConfigUnresolved")))
+            source.splitFolder?.takeIf { source.splitFolderResolved }?.let { folder ->
                 runCatching { loadSplit(folder, source.root) }.onFailure { onError(folder, it) }.getOrNull()?.let(local::putAll)
             }
             for ((name, feature) in local) result.putIfAbsent(name, feature)
