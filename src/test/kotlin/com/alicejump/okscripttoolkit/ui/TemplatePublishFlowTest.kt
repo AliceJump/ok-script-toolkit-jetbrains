@@ -21,6 +21,7 @@ import java.nio.file.Path
 import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertContentEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
@@ -139,6 +140,85 @@ class TemplatePublishFlowTest {
             assertTrue(Files.readString(enumFile).contains("class ApprovedLabels(str, Enum):"),
                 "the writer uses the reviewed class name without consulting later project settings")
             assertEquals(otherRoot.resolve(directory).resolve("coco_annotations.json"), shared.annotationFile)
+        }
+    }
+
+    @Test fun `commit probe rejects configuration root or enum changes after staging without replacing old outputs`() {
+        for (scenario in listOf("split moved", "split disabled", "Packed destructive", "Packed new warning", "root", "enum")) {
+            val root = TestTmp.create("publish-commit-probe").toPath()
+            val folder = Files.createDirectories(root.resolve("authoring"))
+            assertTrue(ImageIO.write(BufferedImage(20, 12, BufferedImage.TYPE_INT_RGB), "png", folder.resolve("original.png").toFile()))
+            val coco = CocoData(mutableListOf(CocoImage(1, "original.png", 20, 12)),
+                mutableListOf(CocoAnnotation(1, 1, 1, intArrayOf(2, 3, 4, 2), 8)), mutableListOf(CocoCategory(1, "new_button")))
+            Files.writeString(folder.resolve("coco_annotations.json"), CocoAnnotationData.serializeCoco(coco).toString())
+            val project = Proxy.newProxyInstance(Project::class.java.classLoader, arrayOf(Project::class.java)) { _, _, _ -> null } as Project
+            val enumFile = Files.writeString(root.resolve("Labels.py"), "class ApprovedLabels:\n    pass\n")
+            val review = readTemplateEnumForReview(enumFile, "ApprovedLabels")
+            val format = if (scenario.startsWith("Packed")) TemplateExportFormat.PACKED else TemplateExportFormat.SPLIT
+            val plan = TemplatePublishPlan(root, "assets", enumFile.toString(), format, "authoring",
+                expectedEnumRevision = review.revision, enumClassName = review.className)
+            val assets = Files.createDirectories(plan.target)
+            val images = Files.createDirectories(assets.resolve("images"))
+            val oldImage = Files.writeString(images.resolve("old.png"), "old packed image")
+            val oldCoco = Files.writeString(assets.resolve("coco_annotations.json"), "old packed annotations")
+            val runtime = when (scenario) {
+                "Packed destructive" -> images.resolve("runtime")
+                "Packed new warning" -> root.resolve("other-runtime")
+                else -> assets.resolve("templates")
+            }
+            Files.createDirectories(runtime)
+            val crop = runtime.resolve("old_20x12_0_0.png")
+            assertTrue(ImageIO.write(BufferedImage(3, 2, BufferedImage.TYPE_INT_RGB), "png", crop.toFile()))
+            val cropBytes = Files.readAllBytes(crop)
+            var currentRoot = root
+            var config = WindowConfig()
+            assertEquals(TemplatePublishPolicy.Validation.Ready, plan.validateBeforeWrite({ currentRoot }, { config }))
+            fun stageDirectory(): Path? = listOf(assets, assets.resolve("templates")).firstNotNullOfOrNull { parent ->
+                if (!Files.isDirectory(parent)) null else Files.list(parent).use { entries ->
+                    entries.filter { it.fileName.toString().startsWith(".ok-toolkit-") }.findFirst().orElse(null)
+                }
+            }
+            var stagingStarted = false
+            var checkedCommit = false
+            val error = assertFailsWith<TemplatePublishValidationException> {
+                plan.loadData(project).saveToAssets(assets.toString(), true, enumFile.toString(), format,
+                    expectedEnumRevision = plan.expectedEnumRevision, enumClassName = plan.enumClassName,
+                    beforeCommit = {
+                        checkedCommit = true
+                        assertTrue(stagingStarted)
+                        assertTrue(Files.walk(checkNotNull(stageDirectory())).use { entries ->
+                            entries.anyMatch { Files.isRegularFile(it) && it.fileName.toString().endsWith(".png") }
+                        }, "the final configuration probe runs after rendering")
+                        plan.requireBeforeCommit({ currentRoot }, { config })
+                    }) { _, _ ->
+                    if (!stagingStarted && stageDirectory() != null) {
+                        stagingStarted = true
+                        when (scenario) {
+                            "split moved", "Packed new warning" -> config = WindowConfig(templateFolder = "other-runtime", templateFolderDeclared = true)
+                            "split disabled" -> config = WindowConfig(templateFolderDeclared = true)
+                            "Packed destructive" -> config = WindowConfig(templateFolder = "assets/images/runtime", templateFolderDeclared = true)
+                            "root" -> currentRoot = root.resolve("other-project")
+                            "enum" -> Files.writeString(enumFile, "external enum")
+                        }
+                    }
+                }
+            }
+            assertTrue(checkedCommit)
+            when (scenario) {
+                "Packed destructive" -> assertIs<TemplatePublishPolicy.Validation.PackedSplitConflict>(error.validation)
+                "Packed new warning" -> assertIs<TemplatePublishPolicy.Validation.ConfirmPacked>(error.validation)
+                "root" -> assertEquals(TemplatePublishPolicy.Validation.ProjectChanged, error.validation)
+                "enum" -> assertIs<TemplatePublishPolicy.Validation.EnumChanged>(error.validation)
+                else -> assertIs<TemplatePublishPolicy.Validation.SplitUnavailable>(error.validation)
+            }
+            assertEquals("old packed image", Files.readString(oldImage))
+            assertEquals("old packed annotations", Files.readString(oldCoco))
+            assertContentEquals(cropBytes, Files.readAllBytes(crop))
+            assertEquals(if (scenario == "enum") "external enum" else review.text, Files.readString(enumFile))
+            assertTrue(!Files.exists(assets.resolve("templates/new_button_20x12_2_3.png")))
+            assertNull(stageDirectory(), "a rejected commit must release its rendered staging directory")
+            assertTrue(Files.list(root).use { entries -> entries.noneMatch { it.fileName.toString().startsWith(".ok-toolkit-") } },
+                "the separately staged enum must also be cleaned")
         }
     }
 

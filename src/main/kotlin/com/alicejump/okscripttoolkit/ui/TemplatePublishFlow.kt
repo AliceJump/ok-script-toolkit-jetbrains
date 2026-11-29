@@ -24,6 +24,10 @@ import com.intellij.openapi.ui.Messages
 import java.nio.file.Files
 import java.nio.file.Path
 
+internal class TemplatePublishValidationException(val validation: TemplatePublishPolicy.Validation) : IllegalStateException(
+    OkScriptToolkitBundle.message("templateAsset.exportOptionsChanged"),
+)
+
 internal data class TemplatePublishPlan(
     val root: Path,
     val targetName: String,
@@ -44,10 +48,16 @@ internal data class TemplatePublishPlan(
         if (reuseFor(currentRoot()) == null) return TemplatePublishPolicy.Validation.ProjectChanged
         val enumPath = enumFile?.let(Path::of)
         val validation = TemplatePublishPolicy.validate(root, targetName, format, config, confirmedPackedWarnings, enumPath)
+        if (reuseFor(currentRoot()) == null) return TemplatePublishPolicy.Validation.ProjectChanged
         if (enumPath != null && (validation == TemplatePublishPolicy.Validation.Ready || validation is TemplatePublishPolicy.Validation.ConfirmPacked) &&
             (enumClassName == null || !templateEnumRevisionMatches(enumPath, expectedEnumRevision)))
             return TemplatePublishPolicy.Validation.EnumChanged(enumPath)
         return validation
+    }
+
+    fun requireBeforeCommit(currentRoot: () -> Path?, readConfig: () -> WindowConfig?) {
+        val validation = validateBeforeWrite(currentRoot, readConfig)
+        if (validation != TemplatePublishPolicy.Validation.Ready) throw TemplatePublishValidationException(validation)
     }
 
     /** Publishing owns this service instance; late panel loads cannot replace its source data. */
@@ -195,12 +205,34 @@ internal object TemplatePublishFlow {
     fun validateBeforeWrite(project: Project, plan: TemplatePublishPlan): TemplatePublishPolicy.Validation =
         plan.validateBeforeWrite({ project.service<OkProjectDataService>().rootPath() }, { probeConfig(project, plan.root) })
 
-    /** Resume only template configuration; previously published position resources must not run again. */
+    /** Resolve every remaining template decision before a combined publish can write any positions. */
+    fun prepareBeforeWrite(project: Project, initial: TemplatePublishPlan, allowProjectChange: Boolean): TemplatePublishPlan? {
+        var plan = initial
+        while (true) {
+            var validation: TemplatePublishPolicy.Validation = TemplatePublishPolicy.Validation.Ready
+            if (!ProgressManager.getInstance().runProcessWithProgressSynchronously({
+                validation = validateBeforeWrite(project, plan)
+            }, message("templateAsset.exportProbeConfig"), true, project)) return null
+            if (validation == TemplatePublishPolicy.Validation.Ready) return plan
+            plan = resumeAfterValidation(project, plan, validation, allowProjectChange) ?: return null
+        }
+    }
+
+    /** Staging has finished; new choices must abort and release the exporter before showing any UI. */
+    fun requireBeforeCommit(project: Project, plan: TemplatePublishPlan) =
+        plan.requireBeforeCommit({ project.service<OkProjectDataService>().rootPath() }, { probeConfig(project, plan.root) })
+
+    /** Only standalone template publishing may move to another project after its original plan becomes stale. */
     fun resumeAfterValidation(project: Project, plan: TemplatePublishPlan,
-                              validation: TemplatePublishPolicy.Validation): TemplatePublishPlan? {
+                              validation: TemplatePublishPolicy.Validation,
+                              allowProjectChange: Boolean = true): TemplatePublishPlan? {
         if (plan.reuseFor(project.service<OkProjectDataService>().rootPath()) == null ||
-            validation == TemplatePublishPolicy.Validation.ProjectChanged) return configure(project)
-        return when (validation) {
+            validation == TemplatePublishPolicy.Validation.ProjectChanged) {
+            if (allowProjectChange) return configure(project)
+            showProjectChanged(project)
+            return null
+        }
+        val next = when (validation) {
             TemplatePublishPolicy.Validation.Ready -> plan
             is TemplatePublishPolicy.Validation.ConfirmPacked -> if (confirmPacked(project, validation.warning))
                 plan.copy(confirmedPackedWarnings = plan.confirmedPackedWarnings + validation.warning) else null
@@ -209,6 +241,12 @@ internal object TemplatePublishFlow {
                 configure(project, plan)
             }
         }
+        if (!allowProjectChange && (plan.reuseFor(project.service<OkProjectDataService>().rootPath()) == null ||
+                (next != null && next.reuseFor(plan.root) == null))) {
+            showProjectChanged(project)
+            return null
+        }
+        return next
     }
 
     private fun validateFresh(project: Project, root: Path, targetName: String, format: TemplateExportFormat,
@@ -245,8 +283,12 @@ internal object TemplatePublishFlow {
             message("annotation.cancel"), Messages.getWarningIcon()) == Messages.YES
     }
 
-    private fun showBlocked(project: Project, validation: TemplatePublishPolicy.Validation) {
+    fun showProjectChanged(project: Project) = showBlocked(project, TemplatePublishPolicy.Validation.ProjectChanged)
+
+    fun showBlocked(project: Project, validation: TemplatePublishPolicy.Validation) {
         when (validation) {
+            TemplatePublishPolicy.Validation.ProjectChanged -> Messages.showWarningDialog(project,
+                message("templateAsset.exportProjectChanged"), publishTitle())
             is TemplatePublishPolicy.Validation.SplitUnavailable -> {
                 val warning = when {
                     validation.unknownConfig -> message("templateAsset.exportProbeFailed")
@@ -257,6 +299,10 @@ internal object TemplatePublishFlow {
             }
             is TemplatePublishPolicy.Validation.InvalidPackedSource -> Messages.showErrorDialog(project,
                 message("templateAsset.exportPackedInvalid", validation.warning.folder, validation.warning.reason), publishTitle())
+            is TemplatePublishPolicy.Validation.PackedSplitConflict -> Messages.showWarningDialog(project,
+                message("templateAsset.exportPackedSplitConflict", validation.folder), publishTitle())
+            is TemplatePublishPolicy.Validation.ConfirmPacked -> Messages.showWarningDialog(project,
+                message("templateAsset.exportOptionsChanged"), publishTitle())
             is TemplatePublishPolicy.Validation.EnumSplitConflict -> Messages.showWarningDialog(project,
                 message("templateAsset.exportEnumSplitConflict", validation.folder), publishTitle())
             is TemplatePublishPolicy.Validation.EnumChanged -> Messages.showWarningDialog(project,

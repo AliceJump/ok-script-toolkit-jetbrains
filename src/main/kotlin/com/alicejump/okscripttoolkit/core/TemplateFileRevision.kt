@@ -41,6 +41,30 @@ class TemplateEnumRevisionChangedException(val file: Path) : IllegalStateExcepti
     OkScriptToolkitBundle.message("templateAsset.exportEnumChanged", file),
 )
 
-internal fun requireEnumRevision(file: Path, expected: TemplateFileRevision) {
-    if (readTemplateFileRevision(file) != expected) throw TemplateEnumRevisionChangedException(file)
+internal fun requireTemplateFileRevision(
+    file: Path,
+    expected: TemplateFileRevision,
+    changed: () -> RuntimeException,
+    readRevision: (Path) -> TemplateFileRevision = ::readTemplateFileRevision,
+): TemplateFileRevision {
+    val current = try { readRevision(file) } catch (_: NoSuchFileException) {
+        val confirmed = try { readRevision(file) } catch (retryError: NoSuchFileException) {
+            val attributes = try { Files.readAttributes(file, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
+            catch (_: NoSuchFileException) { null }
+            if (attributes == null) throw changed()
+            throw retryError
+        }
+        if (confirmed == TemplateFileRevision.Missing) throw changed()
+        confirmed
+    }
+    if (current != expected) throw changed()
+    return current
+}
+
+internal fun requireEnumRevision(
+    file: Path,
+    expected: TemplateFileRevision,
+    readRevision: (Path) -> TemplateFileRevision = ::readTemplateFileRevision,
+) {
+    requireTemplateFileRevision(file, expected, { TemplateEnumRevisionChangedException(file) }, readRevision)
 }

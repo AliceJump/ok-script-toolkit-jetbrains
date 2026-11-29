@@ -74,7 +74,7 @@ object SplitTemplateExport {
         enumFile: Path? = null,
         writeEnum: ((Path, List<String>) -> Unit)? = null,
         onProgress: (Int, Int) -> Unit = { _, _ -> },
-    ): Unit = export(data, sourceFolder, targetFolder, sourceText, enumFile, writeEnum, null, onProgress)
+    ): Unit = export(data, sourceFolder, targetFolder, sourceText, enumFile, writeEnum, expectedEnumRevision = null, onProgress = onProgress)
 
     fun export(
         data: CocoData,
@@ -84,6 +84,7 @@ object SplitTemplateExport {
         enumFile: Path? = null,
         writeEnum: ((Path, List<String>) -> Unit)? = null,
         expectedEnumRevision: TemplateFileRevision?,
+        beforeCommit: () -> Unit = {},
         onProgress: (Int, Int) -> Unit = { _, _ -> },
     ): Unit = TemplateExportLocks.withResources(targetFolder, enumFile, listOf(targetFolder.resolve("templates"))) {
         val source = physicalPath(sourceFolder)
@@ -170,6 +171,7 @@ object SplitTemplateExport {
                 Files.createDirectories(stagedEnum.parent)
                 writeEnum(stagedEnum, seen.keys.sorted())
             }
+            beforeCommit()
             onProgress(data.annotations.size, data.annotations.size)
             // Revalidate before committing in case another editor added an unrelated file.
             require(existingFiles(output) == existing && existing.all { readTemplateFileRevision(output.resolve(it)) == existingRevisions[it] }) {
@@ -193,6 +195,9 @@ object SplitTemplateExport {
             }
             // Every target filesystem must support safe install and restoration before any old file moves.
             for (move in moves) workspaces.getOrPut(move.destination.parent) { prepareTemplateFileWorkspace(move.destination.parent) }
+            for (move in moves) if (move.expected != TemplateFileRevision.Missing) {
+                probeTemplateFileRestoration(move.destination, workspaces.getValue(move.destination.parent))
+            }
             try {
                 for (move in moves) {
                     commitTemplateFile(move, workspaces.getValue(move.destination.parent))
@@ -209,6 +214,11 @@ object SplitTemplateExport {
                 }
                 throw error
             }
+            // Commit is complete. Keep detected edits through old descriptors without undoing new output.
+            try {
+                verifyTemplateBackups(moves.filter { it.hadOriginal }.map { it.backup to it.expected },
+                    listOfNotNull(stage, enumStage) + workspaces.values)
+            } catch (error: Exception) { preserve = true; throw error }
         } finally {
             if (!preserve) {
                 stage.toFile().deleteRecursively()

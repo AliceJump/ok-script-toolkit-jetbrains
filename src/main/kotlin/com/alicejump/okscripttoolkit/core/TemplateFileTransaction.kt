@@ -15,6 +15,18 @@ internal data class TemplateFileMove(
     var hadOriginal: Boolean = false, var installed: TemplateFileRevision? = null,
 )
 
+class PublishedTemplateBackupsChangedException(val paths: List<Path>, val details: List<String>) : IllegalStateException(
+    OkScriptToolkitBundle.message("templateAsset.exportBackupsChanged", paths.joinToString(", "), details.joinToString("; ")),
+)
+
+internal fun verifyTemplateBackups(backups: List<Pair<Path, TemplateFileRevision>>, paths: List<Path>) {
+    val changed = backups.mapNotNull { (file, expected) ->
+        try { if (readTemplateFileRevision(file) != expected) file.toString() else null }
+        catch (error: Exception) { "$file: $error" }
+    }
+    if (changed.isNotEmpty()) throw PublishedTemplateBackupsChangedException(paths, changed)
+}
+
 /** Normal directory creation inherits destination permissions; native Split loaders skip directories. */
 internal fun prepareTemplateFileWorkspace(
     directory: Path,
@@ -36,6 +48,22 @@ internal fun prepareTemplateFileWorkspace(
     }
 }
 
+/** Probe each original too: a readable file owned by someone else may not permit hard links. */
+internal fun probeTemplateFileRestoration(
+    file: Path,
+    workspace: Path,
+    createLink: (Path, Path) -> Unit = { source, target -> Files.createLink(target, source); Unit },
+) {
+    val probe = workspace.resolve("restore-probe-${UUID.randomUUID()}")
+    var linked = false
+    try {
+        createLink(file, probe)
+        linked = true
+    } catch (error: Exception) {
+        throw IllegalStateException(OkScriptToolkitBundle.message("templateAsset.exportHardLinksUnavailable", file), error)
+    } finally { if (linked) Files.delete(probe) }
+}
+
 internal fun linkTemplateFileWithoutReplacing(source: Path, target: Path, changed: () -> RuntimeException) {
     try { Files.createLink(target, source) }
     catch (_: FileAlreadyExistsException) { throw changed() }
@@ -44,15 +72,15 @@ internal fun linkTemplateFileWithoutReplacing(source: Path, target: Path, change
 internal fun commitTemplateFile(
     move: TemplateFileMove,
     workspace: Path,
+    readRevision: (Path) -> TemplateFileRevision = ::readTemplateFileRevision,
     moveEntry: (Path, Path) -> Unit = { source, target -> Files.move(source, target); Unit },
 ) {
-    val current = readTemplateFileRevision(move.destination)
-    if (current != move.expected) throw move.changed()
+    val current = requireTemplateFileRevision(move.destination, move.expected, move.changed, readRevision)
     if (current != TemplateFileRevision.Missing) {
         Files.createDirectories(move.backup.parent)
         moveEntry(move.destination, move.backup)
         move.hadOriginal = true
-        if (readTemplateFileRevision(move.backup) != move.expected) throw move.changed()
+        requireTemplateFileRevision(move.backup, move.expected, move.changed, readRevision)
     }
     if (move.staged == null) return
     val temporary = workspace.resolve(".ok-toolkit-install-${UUID.randomUUID()}.tmp")

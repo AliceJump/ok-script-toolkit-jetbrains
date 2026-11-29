@@ -300,6 +300,119 @@ class SplitTemplateExportTest {
     }
 
     @Test
+    fun `enum validation confirms disappearance between stat and open and retains permission failures`() {
+        val f = fixture()
+        val file = f.root.resolve("Labels.py")
+        for (race in listOf("missing", "replacement", "unchanged", "permission")) {
+            Files.writeString(file, "approved enum")
+            val expected = readTemplateFileRevision(file)
+            var reads = 0
+            val denied = java.nio.file.AccessDeniedException(file.toString())
+            val inspect: (Path) -> TemplateFileRevision = { path ->
+                reads++
+                if (reads == 1) {
+                    if (race == "permission") throw denied
+                    if (race == "missing") Files.delete(path)
+                    if (race == "replacement") Files.writeString(path, "replacement enum")
+                    throw java.nio.file.NoSuchFileException(path.toString())
+                }
+                readTemplateFileRevision(path)
+            }
+            when (race) {
+                "permission" -> assertTrue(assertFailsWith<java.nio.file.AccessDeniedException> { requireEnumRevision(file, expected, inspect) } === denied)
+                "unchanged" -> requireEnumRevision(file, expected, inspect)
+                else -> assertFailsWith<TemplateEnumRevisionChangedException> { requireEnumRevision(file, expected, inspect) }
+            }
+            assertEquals(if (race == "permission") 1 else 2, reads)
+        }
+    }
+
+    @Test
+    fun `commit entry and captured backup use confirmed revision conflicts without masking permissions`() {
+        for (phase in listOf("entry", "backup")) for (permission in listOf(false, true)) {
+            val f = fixture()
+            val original = Files.writeString(f.root.resolve("Labels.py"), "approved enum")
+            val stage = Files.createDirectory(f.root.resolve("stage"))
+            val staged = Files.writeString(stage.resolve("new.py"), "generated enum")
+            val backup = stage.resolve("old.py")
+            val workspace = prepareTemplateFileWorkspace(f.root)
+            val move = TemplateFileMove(original, staged, backup, readTemplateFileRevision(original), { TemplateEnumRevisionChangedException(original) })
+            val inspectedPath = if (phase == "entry") original else backup
+            var intercepted = false
+            val denied = java.nio.file.AccessDeniedException(inspectedPath.toString())
+            val inspect: (Path) -> TemplateFileRevision = { file ->
+                if (file == inspectedPath && !intercepted) {
+                    intercepted = true
+                    if (permission) throw denied
+                    if (phase == "entry") Files.delete(file) else Files.writeString(file, "external replacement enum")
+                    throw java.nio.file.NoSuchFileException(file.toString())
+                }
+                readTemplateFileRevision(file)
+            }
+            if (permission) {
+                assertTrue(assertFailsWith<java.nio.file.AccessDeniedException> {
+                    commitTemplateFile(move, workspace, readRevision = inspect)
+                } === denied)
+            } else {
+                assertEquals(original, assertFailsWith<TemplateEnumRevisionChangedException> {
+                    commitTemplateFile(move, workspace, readRevision = inspect)
+                }.file)
+            }
+            assertTrue(intercepted)
+            rollbackTemplateFile(move, workspace)
+            if (!permission && phase == "entry") assertFalse(Files.exists(original))
+            else assertEquals(if (permission) "approved enum" else "external replacement enum", Files.readString(original))
+        }
+    }
+
+    @Test
+    fun `restoration preflight checks the original file even when the owned workspace supports links`() {
+        val f = fixture()
+        val output = Files.createDirectories(f.assets.resolve("templates"))
+        val original = Files.writeString(output.resolve("old_12x10_0_0.png"), "original owner content")
+        val before = readTemplateFileRevision(original)
+        val workspace = prepareTemplateFileWorkspace(output)
+        val failure = assertFailsWith<IllegalStateException> {
+            probeTemplateFileRestoration(original, workspace) { source, _ ->
+                assertEquals(original, source)
+                throw java.nio.file.AccessDeniedException(source.toString())
+            }
+        }
+        assertEquals(OkScriptToolkitBundle.message("templateAsset.exportHardLinksUnavailable", original), failure.message)
+        assertEquals(before, readTemplateFileRevision(original))
+        assertEquals(0L, Files.list(workspace).use { it.count() })
+        probeTemplateFileRestoration(original, workspace)
+        assertEquals(before, readTemplateFileRevision(original), "link/unlink only changes ctime, not the approved content version")
+        assertEquals(0L, Files.list(workspace).use { it.count() })
+    }
+
+    @Test
+    fun `final backup review keeps edits through retained descriptors without rolling back published output`() {
+        val f = fixture()
+        val output = Files.createDirectories(f.assets.resolve("templates"))
+        val destination = Files.writeString(output.resolve("feature_12x10_0_0.png"), "original")
+        val stage = Files.createDirectory(output.resolve("stage"))
+        val backup = stage.resolve("old.png")
+        val staged = Files.writeString(stage.resolve("new.png"), "published replacement")
+        val workspace = prepareTemplateFileWorkspace(output)
+        val move = TemplateFileMove(destination, staged, backup, readTemplateFileRevision(destination), { IllegalStateException("changed") })
+        Files.newByteChannel(destination, java.nio.file.StandardOpenOption.WRITE).use { writer ->
+            commitTemplateFile(move, workspace)
+            val edited = "external update through old descriptor".toByteArray()
+            writer.position(0)
+            writer.write(java.nio.ByteBuffer.wrap(edited))
+            writer.truncate(edited.size.toLong())
+            val failure = assertFailsWith<PublishedTemplateBackupsChangedException> {
+                verifyTemplateBackups(listOf(backup to move.expected), listOf(stage, workspace))
+            }
+            assertEquals(listOf(stage, workspace), failure.paths)
+            assertEquals(listOf(backup.toString()), failure.details)
+            assertEquals("external update through old descriptor", Files.readString(backup))
+            assertEquals("published replacement", Files.readString(destination))
+        }
+    }
+
+    @Test
     fun `late enum installation failure rolls back installed crops stale removals and the original enum`() {
         val f = fixture()
         SplitTemplateExport.export(f.data, f.source, f.assets)

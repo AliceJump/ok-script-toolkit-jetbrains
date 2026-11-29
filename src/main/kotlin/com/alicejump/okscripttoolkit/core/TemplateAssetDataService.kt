@@ -80,6 +80,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         format: TemplateExportFormat,
         expectedEnumRevision: TemplateFileRevision?,
         enumClassName: String? = null,
+        beforeCommit: () -> Unit = {},
         onProgress: (Int, Int) -> Unit,
     ) {
         check(readErrors.isEmpty()) { OkScriptToolkitBundle.message("templateAsset.sourceInvalid") }
@@ -105,13 +106,19 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             require(isPathInsideRoot(projectDir, Paths.get(targetFolder, "templates").toString())) {
                 OkScriptToolkitBundle.message("templateAsset.splitSourceOverlap")
             }
-            SplitTemplateExport.export(
-                cocoData, checkNotNull(templateFolder), Paths.get(targetFolder), revision,
-                enumFile?.let(Paths::get),
-                { staged, labels -> generateLabelEnum(staged.toString(), labels, enumFile!!, enumClassName) },
-                expectedEnumRevision,
-                onProgress,
-            )
+            try {
+                SplitTemplateExport.export(
+                    cocoData, checkNotNull(templateFolder), Paths.get(targetFolder), revision,
+                    enumFile?.let(Paths::get),
+                    { staged, labels -> generateLabelEnum(staged.toString(), labels, enumFile!!, enumClassName) },
+                    expectedEnumRevision = expectedEnumRevision,
+                    beforeCommit = beforeCommit,
+                    onProgress = onProgress,
+                )
+            } catch (published: PublishedTemplateBackupsChangedException) {
+                AnnotationDataChanges.notify(Paths.get(targetFolder, "templates"))
+                throw published
+            }
             AnnotationDataChanges.notify(Paths.get(targetFolder, "templates"))
             return
         }
@@ -120,11 +127,11 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             val enumTarget = enumFile?.let(Paths::get)
             val originalEnumRevision = enumTarget?.let { expectedEnumRevision ?: readTemplateFileRevision(it) }
             if (enumTarget != null && originalEnumRevision != null) requireEnumRevision(enumTarget, originalEnumRevision)
-            savePackedToAssets(targetFolder, enumFile, originalEnumRevision, enumClassName, onProgress)
+            savePackedToAssets(targetFolder, enumFile, originalEnumRevision, enumClassName, beforeCommit, onProgress)
         }
     }
 
-    private fun savePackedToAssets(targetFolder: String, enumFile: String?, originalEnumRevision: TemplateFileRevision?, enumClassName: String?, onProgress: (Int, Int) -> Unit) {
+    private fun savePackedToAssets(targetFolder: String, enumFile: String?, originalEnumRevision: TemplateFileRevision?, enumClassName: String?, beforeCommit: () -> Unit, onProgress: (Int, Int) -> Unit) {
         val targetImagesDir = Paths.get(targetFolder, "images")
 
         // 1. 只处理有标注的图片
@@ -287,6 +294,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         val installedNestedEnumRevision = if (enumInImages && stagedEnum != null) readTemplateFileRevision(stagedEnum) else null
 
         // UI 的进度回调会检查取消；最后一次回调后仍可能在生成 COCO/枚举期间取消。
+        beforeCommit()
         onProgress(completed, total)
 
         // 备份旧产物再逐项替换；任何提交错误都逆序恢复。提交开始后不再检查取消。
@@ -306,6 +314,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         if (enumTarget != null && stagedEnum != null && !enumInImages) {
             val backup = enumStagingRoot!!.resolve("old").resolve(enumTarget.fileName)
             enumWorkspace = prepareTemplateFileWorkspace(enumTarget.toAbsolutePath().parent)
+            if (originalEnumRevision != TemplateFileRevision.Missing) probeTemplateFileRestoration(enumTarget, enumWorkspace)
             moves.add(ExportMove(enumTarget, stagedEnum, backup, protectedFile = TemplateFileMove(
                 enumTarget, stagedEnum, backup, originalEnumRevision!!, { TemplateEnumRevisionChangedException(enumTarget) },
             )))
@@ -362,6 +371,16 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             }
             throw error
         }
+        val enumBackups = mutableListOf<Pair<Path, TemplateFileRevision>>()
+        for (move in moves) {
+            if (move.protectedFile?.hadOriginal == true) enumBackups += move.backup to move.protectedFile.expected
+            if (enumInImages && move.destination == targetImagesDir && move.hadOriginal) {
+                enumBackups += move.backup.resolve(targetImagesDir.toAbsolutePath().normalize()
+                    .relativize(enumTarget!!.toAbsolutePath().normalize())) to originalEnumRevision!!
+            }
+        }
+        try { verifyTemplateBackups(enumBackups, listOfNotNull(stagingRoot, enumStagingRoot, enumWorkspace)) }
+        catch (error: Exception) { preserveStaging = true; throw error }
         } finally {
             // 回滚不完整时保留备份以便人工恢复；清理失败不改变已完成的提交结果。
             if (!preserveStaging) {

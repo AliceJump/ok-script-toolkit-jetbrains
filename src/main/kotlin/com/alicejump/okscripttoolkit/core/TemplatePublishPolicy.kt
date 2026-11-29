@@ -17,6 +17,7 @@ internal object TemplatePublishPolicy {
         data object ProjectChanged : Validation
         data class SplitUnavailable(val folder: Path?, val unknownConfig: Boolean) : Validation
         data class InvalidPackedSource(val warning: PackedWarning.InvalidSplit) : Validation
+        data class PackedSplitConflict(val folder: Path) : Validation
         data class ConfirmPacked(val warning: PackedWarning) : Validation
         data class EnumSplitConflict(val folder: Path) : Validation
         data class InvalidEnumPath(val file: Path) : Validation
@@ -30,8 +31,7 @@ internal object TemplatePublishPolicy {
             if (!isPathInsideRoot(root.toString(), enumFile.toString())) return Validation.InvalidEnumPath(enumFile)
             try {
                 val enumPath = physicalPath(enumFile)
-                val mainFolder = if (config == null) root.resolve("assets/templates") else splitFolder(root, "assets", config)
-                for (folder in listOfNotNull(mainFolder, splitFolder(root, "ok_tasks/assets", config))) {
+                for (folder in protectedSplitFolders(root, config)) {
                     val splitPath = physicalPath(folder)
                     if (enumPath.startsWith(splitPath) || splitPath.startsWith(enumPath)) return Validation.EnumSplitConflict(folder)
                 }
@@ -43,6 +43,15 @@ internal object TemplatePublishPolicy {
             return if (acceptsSplit(root, targetName, config)) Validation.Ready else
                 Validation.SplitUnavailable(splitFolder(root, targetName, config), unknownConfig(targetName, config))
         }
+        for (folder in protectedSplitFolders(root, config)) {
+            try {
+                val images = physicalPath(root.resolve(targetName).resolve("images"))
+                val split = physicalPath(folder)
+                if (images.startsWith(split) || split.startsWith(images)) return Validation.PackedSplitConflict(folder)
+            } catch (error: Exception) {
+                return Validation.InvalidPackedSource(PackedWarning.InvalidSplit(folder, error.message ?: error.javaClass.simpleName))
+            }
+        }
         val warning = packedWarning(root, targetName, config) ?: return Validation.Ready
         if (warning is PackedWarning.InvalidSplit) return Validation.InvalidPackedSource(warning)
         val accepted = confirmed.any { prior ->
@@ -51,6 +60,11 @@ internal object TemplatePublishPolicy {
         }
         return if (accepted) Validation.Ready else Validation.ConfirmPacked(warning)
     }
+
+    private fun protectedSplitFolders(root: Path, config: WindowConfig?): List<Path> = listOfNotNull(
+        if (config == null) root.resolve("assets/templates") else splitFolder(root, "assets", config),
+        splitFolder(root, "ok_tasks/assets", config),
+    )
 
     private fun physicalPath(value: Path): Path {
         val absolute = value.toAbsolutePath().normalize()

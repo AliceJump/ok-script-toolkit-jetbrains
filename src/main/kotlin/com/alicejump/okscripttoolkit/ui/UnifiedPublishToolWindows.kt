@@ -8,6 +8,7 @@ import com.alicejump.okscripttoolkit.core.CocoAnnotationData
 import com.alicejump.okscripttoolkit.core.OkDataChangeService
 import com.alicejump.okscripttoolkit.core.OkProjectDataService
 import com.alicejump.okscripttoolkit.core.PointCatalogService
+import com.alicejump.okscripttoolkit.core.PublishedTemplateBackupsChangedException
 import com.alicejump.okscripttoolkit.core.ResourceAuthoring
 import com.alicejump.okscripttoolkit.core.ScreenshotCapture
 import com.alicejump.okscripttoolkit.core.TemplateAssetDataService
@@ -99,6 +100,7 @@ private class PublishSelectionDialog(
 
 private object UnifiedPublishController {
     fun publish(project: Project, onComplete: () -> Unit) {
+        val selectedRoot = project.service<OkProjectDataService>().rootPath() ?: return
         val availability = availability(project)
         if (!availability.any) {
             if (availability.invalid) notify(project, assetMessage("templateAsset.sourceInvalid"), NotificationType.ERROR)
@@ -111,8 +113,28 @@ private object UnifiedPublishController {
         publishSelectedResources(selection.template, selection.hasPositions,
             { TemplatePublishFlow.configure(project) },
             { PositionPublishFlow.configure(project, selection.rect, selection.point) },
-            { PositionPublishFlow.publish(project, selection.rect, selection.point, it) },
-            { publishTemplate(project, it, onComplete) }, onComplete)
+            { plan, beforeWrite -> PositionPublishFlow.publish(project, selection.rect, selection.point, plan, beforeWrite) },
+            { publishTemplate(project, it, selection.hasPositions, onComplete) }, onComplete,
+            preparePlans = { plans ->
+                fun current() = plans.positions == null || publishRootsMatch(selectedRoot,
+                    project.service<OkProjectDataService>().rootPath(), plans.template?.root, plans.positions.root)
+                if (!current()) {
+                    TemplatePublishFlow.showProjectChanged(project)
+                    null
+                } else {
+                    val template = plans.template?.let {
+                        TemplatePublishFlow.prepareBeforeWrite(project, it, allowProjectChange = plans.positions == null)
+                    }
+                    when {
+                        plans.template != null && template == null -> null
+                        !current() || (plans.positions != null && template != null && template.reuseFor(selectedRoot) == null) -> {
+                            TemplatePublishFlow.showProjectChanged(project)
+                            null
+                        }
+                        else -> ResourcePublishPlans(template, plans.positions)
+                    }
+                }
+            })
     }
 
     private fun availability(project: Project): PublishAvailability {
@@ -136,9 +158,25 @@ private object UnifiedPublishController {
         )
     }
 
-    private fun publishTemplate(project: Project, template: TemplatePublishPlan, onComplete: () -> Unit) {
+    private fun publishTemplate(project: Project, template: TemplatePublishPlan, positionsPublished: Boolean, onComplete: () -> Unit) {
         ProgressManager.getInstance().run(object : Task.Backgroundable(project, publishingMessage("publish.templateProgress"), true) {
             private var validation: TemplatePublishPolicy.Validation = TemplatePublishPolicy.Validation.Ready
+
+            private fun positionsOnly() {
+                notify(project, assetMessage("templateAsset.exportPositionsOnly"), NotificationType.WARNING)
+                onComplete()
+            }
+
+            private fun resumeOrStop(blocked: TemplatePublishPolicy.Validation) {
+                if (positionsPublished) {
+                    TemplatePublishFlow.showBlocked(project, blocked)
+                    positionsOnly()
+                    return
+                }
+                val next = TemplatePublishFlow.resumeAfterValidation(project, template, blocked) ?: return
+                publishTemplate(project, next, false, onComplete)
+            }
+
             override fun run(indicator: ProgressIndicator) {
                 if (template.reuseFor(project.service<OkProjectDataService>().rootPath()) == null) {
                     validation = TemplatePublishPolicy.Validation.ProjectChanged
@@ -152,7 +190,13 @@ private object UnifiedPublishController {
                     validation = TemplatePublishPolicy.Validation.ProjectChanged
                 if (validation != TemplatePublishPolicy.Validation.Ready) return
                 data.saveToAssets(template.target.toString(), template.enumFile != null, template.enumFile, template.format,
-                    expectedEnumRevision = template.expectedEnumRevision, enumClassName = template.enumClassName) { done, total ->
+                    expectedEnumRevision = template.expectedEnumRevision, enumClassName = template.enumClassName,
+                    beforeCommit = {
+                        indicator.text = assetMessage("templateAsset.exportProbeConfig")
+                        TemplatePublishFlow.requireBeforeCommit(project, template)
+                        if (template.reuseFor(project.service<OkProjectDataService>().rootPath()) == null) indicator.cancel()
+                        indicator.checkCanceled()
+                    }) { done, total ->
                     if (template.reuseFor(project.service<OkProjectDataService>().rootPath()) == null) indicator.cancel()
                     indicator.checkCanceled()
                     indicator.fraction = if (total > 0) done.toDouble() / total else 0.0
@@ -163,8 +207,7 @@ private object UnifiedPublishController {
             }
             override fun onSuccess() {
                 if (validation != TemplatePublishPolicy.Validation.Ready) {
-                    val next = TemplatePublishFlow.resumeAfterValidation(project, template, validation) ?: return
-                    publishTemplate(project, next, onComplete)
+                    resumeOrStop(validation)
                     return
                 }
                 val destination = if (template.format == com.alicejump.okscripttoolkit.core.TemplateExportFormat.SPLIT)
@@ -173,13 +216,25 @@ private object UnifiedPublishController {
                 onComplete()
             }
             override fun onThrowable(error: Throwable) {
+                if (error is PublishedTemplateBackupsChangedException) {
+                    notify(project, error.message ?: error.toString(), NotificationType.WARNING)
+                    onComplete()
+                    return
+                }
+                if (error is TemplatePublishValidationException) {
+                    resumeOrStop(error.validation)
+                    return
+                }
                 if (error is TemplateEnumRevisionChangedException) {
-                    val next = TemplatePublishFlow.resumeAfterValidation(project, template,
-                        TemplatePublishPolicy.Validation.EnumChanged(error.file)) ?: return
-                    publishTemplate(project, next, onComplete)
+                    resumeOrStop(TemplatePublishPolicy.Validation.EnumChanged(error.file))
                     return
                 }
                 notify(project, publishingMessage("publish.templateFailed", error.message ?: error), NotificationType.ERROR)
+                if (positionsPublished) positionsOnly()
+            }
+
+            override fun onCancel() {
+                if (positionsPublished) positionsOnly()
             }
         })
     }

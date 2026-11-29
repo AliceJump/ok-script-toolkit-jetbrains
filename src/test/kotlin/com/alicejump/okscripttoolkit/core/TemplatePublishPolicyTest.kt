@@ -207,4 +207,41 @@ class TemplatePublishPolicyTest {
             TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.PACKED, config,
                 enumFile = root.resolve("runtime-other/Labels.py")), "similar text prefixes are separate paths")
     }
+
+    @Test
+    fun `Packed cannot replace any enabled Split directory even after a priority warning was accepted`() {
+        val root = TestTmp.create("template-packed-destructive-source").toPath()
+        for (target in listOf("assets", "ok_tasks/assets")) {
+            for (folder in listOf("$target/images/runtime", "$target/images", target)) {
+                val config = WindowConfig(templateFolder = folder, templateFolderDeclared = true)
+                val rejected = assertIs<TemplatePublishPolicy.Validation.PackedSplitConflict>(
+                    TemplatePublishPolicy.validate(root, target, TemplateExportFormat.PACKED, config,
+                        confirmed = setOf(TemplatePublishPolicy.PackedWarning.UnknownConfig)))
+                assertEquals(root.resolve(folder), rejected.folder)
+            }
+            assertEquals(TemplatePublishPolicy.Validation.Ready,
+                TemplatePublishPolicy.validate(root, target, TemplateExportFormat.PACKED, WindowConfig()),
+                "the default templates sibling is not inside the replaced images directory")
+        }
+    }
+
+    @Test
+    fun `Packed source protection resolves aliases of the output and sources`() {
+        val root = TestTmp.create("template-packed-source-alias").toPath()
+        val runtime = Files.createDirectories(root.resolve("runtime"))
+        Files.createDirectories(root.resolve("assets"))
+        val images = runCatching { Files.createSymbolicLink(root.resolve("assets/images"), runtime) }.getOrNull() ?: return
+        assertIs<TemplatePublishPolicy.Validation.PackedSplitConflict>(TemplatePublishPolicy.validate(root, "assets",
+            TemplateExportFormat.PACKED, WindowConfig(templateFolder = "runtime", templateFolderDeclared = true)))
+        assertEquals(TemplatePublishPolicy.Validation.Ready, TemplatePublishPolicy.validate(root, "assets",
+            TemplateExportFormat.PACKED, WindowConfig(templateFolder = "runtime-other", templateFolderDeclared = true)))
+        Files.delete(images)
+        Files.createDirectories(images)
+        val custom = root.resolve("ok_tasks/assets/templates")
+        Files.createDirectories(custom.parent)
+        Files.createSymbolicLink(custom, images.resolve("runtime").also { Files.createDirectories(it) })
+        assertIs<TemplatePublishPolicy.Validation.PackedSplitConflict>(TemplatePublishPolicy.validate(root, "assets",
+            TemplateExportFormat.PACKED, WindowConfig(templateFolderDeclared = true)),
+            "a main Packed export must protect the custom source too")
+    }
 }
