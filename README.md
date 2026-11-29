@@ -89,7 +89,7 @@ Split 进入标注器时按源标注 ID 聚焦，避免同一张原图上的多�
 
 导出会先校验并暂存图片与枚举，提交开始前可以取消。提交失败时尝试恢复旧输出，并保留捕获的新文件及其后续句柄写入，错误中会明确恢复结果和保留位置；若回滚也失败，目录可能包含部分新输出，需根据列出的备份恢复。成功时清理过期拆分 PNG，保留其他子目录。未知文件会阻止导出，枚举文件需放在拆分目录和源标注目录之外。原 COCO 合图和标注不会因选择拆分而删除。
 
-Packed 枚举路径不能依赖将随 `images` 替换而消失的链接。链接位于 `images` 内，或 Java 无法核实目录重解析点的中间目标（例如 Windows junction）时，需改选枚举的实际路径。这不限制 Split 输出目录的 junction。完整规则见[模板导出与原图定位](https://github.com/AliceJump/ok-script-toolkit/blob/3fa15bf7498557e7595a0b2650805e05a4f5ff2a/docs/template-export.md)。
+Packed 发布不能破坏运行时来源或枚举依赖的中间链接。Java 无法核实目录重解析链的中间目标（例如 Windows junction）时，相关的枚举写入、Packed 发布或联合位置发布会停止，需使用来源和输出的实际路径，或从实际目录重新打开项目。独立 Split 导出仍支持输出目录 junction；保留该布局时可单独发布模板。完整规则见[模板导出与原图定位](https://github.com/AliceJump/ok-script-toolkit/blob/53938101b3942f7174da30a3a8b7de4c422dbd29/docs/template-export.md)。
 
 Split 导出和反查暂不接受带 EXIF 旋转方向 2–8 的 JPEG，以免与框架默认 `cv2.imread` 的方向不一致；请先转为正向 PNG 并确认标注。联合发布会在位置首写前预留模板资源，且禁止位置 JSON/Python 写入活动 Split 目录。
 

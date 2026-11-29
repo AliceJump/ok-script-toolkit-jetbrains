@@ -1,5 +1,6 @@
 package com.alicejump.okscripttoolkit.core
 
+import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -34,7 +35,8 @@ internal object TemplatePublishPolicy {
 
     /** Re-evaluate the current configuration and source; acknowledgements apply only to the same warning. */
     fun validate(root: Path, targetName: String, format: TemplateExportFormat, config: WindowConfig?,
-                 confirmed: Set<PackedWarning> = emptySet(), enumFile: Path? = null): Validation {
+                 confirmed: Set<PackedWarning> = emptySet(), enumFile: Path? = null,
+                 inspectLink: (Path, Path) -> Path? = { file, directory -> templatePathLinkInside(file, directory) }): Validation {
         if (format == TemplateExportFormat.PACKED && config == null) return Validation.PackedConfigUnavailable
         if (enumFile != null) {
             if (config == null) return Validation.EnumConfigUnavailable
@@ -58,11 +60,11 @@ internal object TemplatePublishPolicy {
                 val split = outputPath(folder)
                 for (name in listOf("images", "coco_annotations.json")) {
                     val output = outputPath(root.resolve(targetName).resolve(name))
-                    if (overlap(output, split) || templatePathLinkInside(folder, output.physical, followOpaqueDirectories = true) != null)
+                    if (overlap(output, split) || inspectLink(folder, output.physical) != null)
                         return Validation.PackedSplitConflict(folder)
                 }
             } catch (error: Exception) {
-                return Validation.InvalidPackedSource(PackedWarning.InvalidSplit(folder, error.message ?: error.javaClass.simpleName))
+                return Validation.InvalidPackedSource(PackedWarning.InvalidSplit(folder, linkInspectionFailure(error)))
             }
         }
         val warning = packedWarning(root, targetName, checkNotNull(config)) ?: return Validation.Ready
@@ -95,26 +97,32 @@ internal object TemplatePublishPolicy {
     }
 
     /** The final position guard reuses probed logical sources and resolves their current physical paths. */
-    fun validatePositionPaths(files: List<OutputPath>, splitFolders: List<Path>, templateOutputs: List<Path>): Validation {
+    fun validatePositionPaths(files: List<OutputPath>, splitFolders: List<Path>, templateOutputs: List<Path>,
+                              inspectLink: (Path, Path) -> Path? = { file, directory -> templatePathLinkInside(file, directory) }): Validation {
         for (file in files) {
             try {
                 for (folder in splitFolders) {
-                    if (overlap(file, outputPath(folder)) || templatePathLinkInside(folder, file.physical, followOpaqueDirectories = true) != null)
+                    if (overlap(file, outputPath(folder)) || inspectLink(folder, file.physical) != null)
                         return Validation.PositionSplitConflict(folder)
                 }
                 for (output in templateOutputs) {
                     val templateOutput = outputPath(output)
                     if (overlap(file, templateOutput) ||
-                        templatePathLinkInside(file.file, templateOutput.physical, followOpaqueDirectories = true) != null ||
-                        templatePathLinkInside(output, file.physical, followOpaqueDirectories = true) != null)
+                        inspectLink(file.file, templateOutput.physical) != null ||
+                        inspectLink(output, file.physical) != null)
                         return Validation.PositionOutputConflict(file.file, output)
                 }
             } catch (error: Exception) {
-                return Validation.InvalidPositionPath(file.file, error.message ?: error.javaClass.simpleName)
+                return Validation.InvalidPositionPath(file.file, linkInspectionFailure(error))
             }
         }
         return Validation.Ready
     }
+
+    private fun linkInspectionFailure(error: Exception): String =
+        if (error is TemplateOpaqueDirectoryLinkException)
+            OkScriptToolkitBundle.message("templateAsset.exportUnverifiableSourceLink", error.entry)
+        else error.message ?: error.javaClass.simpleName
 
     fun outputPath(file: Path): OutputPath = OutputPath(file.toAbsolutePath().normalize(), physicalPath(file))
 

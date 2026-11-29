@@ -2,6 +2,7 @@ package com.alicejump.okscripttoolkit.core
 
 import com.alicejump.okscripttoolkit.TestTmp
 import com.alicejump.okscripttoolkit.TestFileLinks
+import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import java.awt.image.BufferedImage
 import java.nio.file.Files
 import java.nio.file.Path
@@ -347,6 +348,78 @@ class TemplatePublishPolicyTest {
             assertTrue(Files.isSymbolicLink(source))
             assertTrue(Files.isRegularFile(safe.resolve("button_20x12_2_3.png")))
         }
+    }
+
+    @Test
+    fun `Packed rejects opaque source chains even when their final real path is outside replaced outputs`() {
+        for (target in listOf("assets", "ok_tasks/assets")) for (entry in listOf("images", "coco_annotations.json")) {
+            val root = TestTmp.create("template-packed-opaque-source").toPath()
+            val safe = Files.createDirectories(root.resolve("shared-templates"))
+            val crop = safe.resolve("button_20x12_2_3.png")
+            png(crop)
+            val original = Files.readAllBytes(crop)
+            val replaced = Files.createDirectories(root.resolve(target).resolve(entry))
+            val internal = TestFileLinks.createSymbolicLink(replaced.resolve("runtime"), safe)
+            val opaque = TestFileLinks.createSymbolicLink(root.resolve("opaque-source"), internal)
+            val config = WindowConfig(templateFolder = opaque.toString(), templateFolderDeclared = true)
+            val accepted = setOf(TemplatePublishPolicy.PackedWarning.ActiveSplit(safe))
+            assertEquals(safe.toRealPath(), opaque.toRealPath(), "the final target hides the entry that Packed would remove")
+
+            // Only model NIO's opaque-entry classification. The chain and physical paths are real.
+            val rejected = assertIs<TemplatePublishPolicy.Validation.InvalidPackedSource>(
+                TemplatePublishPolicy.validate(root, target, TemplateExportFormat.PACKED, config, accepted,
+                    inspectLink = { file, directory -> templatePathLinkInside(file, directory, isOpaqueDirectoryLink = { it.isSymbolicLink }) }))
+            assertEquals(opaque, rejected.warning.folder)
+            assertEquals(OkScriptToolkitBundle.message("templateAsset.exportUnverifiableSourceLink",
+                opaque.parent.toRealPath().resolve(opaque.fileName)), rejected.warning.reason)
+
+            assertIs<TemplatePublishPolicy.Validation.PackedSplitConflict>(
+                TemplatePublishPolicy.validate(root, target, TemplateExportFormat.PACKED, config, accepted),
+                "an inspectable chain identifies the actual intermediate conflict")
+            assertEquals(TemplatePublishPolicy.Validation.Ready,
+                TemplatePublishPolicy.validate(root, target, TemplateExportFormat.PACKED,
+                    WindowConfig(templateFolder = safe.toString(), templateFolderDeclared = true), accepted),
+                "selecting the actual source directory makes the layout verifiable")
+            assertTrue(Files.isSymbolicLink(internal))
+            assertTrue(Files.isSymbolicLink(opaque))
+            assertTrue(original.contentEquals(Files.readAllBytes(crop)))
+        }
+    }
+
+    @Test
+    fun `opaque project roots require an actual path for Packed and combined position checks`() {
+        val root = TestTmp.create("template-publish-opaque-root").toPath()
+        val actual = Files.createDirectories(root.resolve("actual-project"))
+        val alias = TestFileLinks.createSymbolicLink(root.resolve("project"), actual)
+        val inspect: (Path, Path) -> Path? = { file, directory ->
+            templatePathLinkInside(file, directory, isOpaqueDirectoryLink = { it.isSymbolicLink })
+        }
+        val reason = OkScriptToolkitBundle.message("templateAsset.exportUnverifiableSourceLink",
+            alias.parent.toRealPath().resolve(alias.fileName))
+        val packed = assertIs<TemplatePublishPolicy.Validation.InvalidPackedSource>(TemplatePublishPolicy.validate(alias,
+            "assets", TemplateExportFormat.PACKED, WindowConfig(), inspectLink = inspect))
+        assertEquals(reason, packed.warning.reason)
+        val positions = alias.resolve("positions.json")
+        val combined = assertIs<TemplatePublishPolicy.Validation.InvalidPositionPath>(TemplatePublishPolicy.validatePositionPaths(
+            listOf(TemplatePublishPolicy.outputPath(positions)), listOf(alias.resolve("assets/templates")),
+            listOf(alias.resolve("assets/images")), inspectLink = inspect))
+        assertEquals(positions, combined.file)
+        assertEquals(reason, combined.reason)
+        assertFalse(Files.exists(actual.resolve("positions.json")))
+        assertEquals(TemplatePublishPolicy.Validation.Ready, TemplatePublishPolicy.validate(actual,
+            "assets", TemplateExportFormat.PACKED, WindowConfig(), inspectLink = inspect))
+    }
+
+    @Test
+    fun `standalone Split keeps directory aliases without declaring opaque chains safe for Packed`() {
+        val root = TestTmp.create("template-split-output-link").toPath()
+        val actual = Files.createDirectories(root.resolve("actual-templates"))
+        Files.createDirectories(root.resolve("assets"))
+        val output = TestFileLinks.createSymbolicLink(root.resolve("assets/templates"), actual)
+        assertEquals(TemplatePublishPolicy.Validation.Ready,
+            TemplatePublishPolicy.validate(root, "assets", TemplateExportFormat.SPLIT, WindowConfig(),
+                inspectLink = { _, _ -> error("standalone Split does not replace a parent of its output directory") }))
+        assertEquals(actual.toRealPath(), output.toRealPath())
     }
 
     @Test

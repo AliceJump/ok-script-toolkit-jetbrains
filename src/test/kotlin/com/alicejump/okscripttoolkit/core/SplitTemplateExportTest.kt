@@ -1113,7 +1113,7 @@ class SplitTemplateExportTest {
     }
 
     @Test
-    fun `read only link policy follows opaque root entries without weakening strict enum or internal link checks`() {
+    fun `opaque links remain unverified while observable internal links are identified without following them`() {
         val f = fixture()
         val actual = Files.createDirectories(f.root.resolve("project"))
         val images = Files.createDirectories(actual.resolve("assets/images")).toRealPath()
@@ -1122,14 +1122,15 @@ class SplitTemplateExportTest {
         // Model Windows' opaque reparse classification only; traversal and real paths stay real.
         val opaque: (java.nio.file.attribute.BasicFileAttributes) -> Boolean = { it.isSymbolicLink }
         val source = rootAlias.resolve("runtime/crop.png")
-        val rejected = assertFailsWith<IllegalArgumentException> {
+        val rejected = assertFailsWith<TemplateOpaqueDirectoryLinkException> {
             templatePathLinkInside(source, images, isOpaqueDirectoryLink = opaque)
         }
         assertEquals(OkScriptToolkitBundle.message("templateAsset.exportEnumOpaqueLink", rootAlias.parent.toRealPath().resolve(rootAlias.fileName)), rejected.message)
-        assertNull(templatePathLinkInside(source, images, followOpaqueDirectories = true, isOpaqueDirectoryLink = opaque))
+        assertEquals(rootAlias.parent.toRealPath().resolve(rootAlias.fileName), rejected.entry)
+        assertNull(templatePathLinkInside(source, images, isOpaqueDirectoryLink = { false }), "inspectable symbolic links remain supported")
         val inside = symbolicLink(images.resolve("runtime-alias"), runtime)
-        assertEquals(inside, templatePathLinkInside(rootAlias.resolve("assets/images/runtime-alias/crop.png"), images,
-            followOpaqueDirectories = true, isOpaqueDirectoryLink = opaque), "a replaceable internal entry is rejected before following it")
+        assertEquals(inside, templatePathLinkInside(inside.resolve("crop.png"), images,
+            isOpaqueDirectoryLink = opaque), "an observable replaceable entry is identified before following it")
     }
 
     @Test

@@ -27,8 +27,12 @@ internal fun templateDirectoryIsLink(file: Path): Boolean {
     return attributes.isSymbolicLink || opaqueDirectoryLink(attributes)
 }
 
-/** Enum writes remain strict; read-only policy checks can follow an opaque directory's final target. */
-internal fun templatePathLinkInside(file: Path, directory: Path, followOpaqueDirectories: Boolean = false,
+internal class TemplateOpaqueDirectoryLinkException(val entry: Path) : IllegalArgumentException(
+    OkScriptToolkitBundle.message("templateAsset.exportEnumOpaqueLink", entry),
+)
+
+/** A final real path cannot prove that an opaque link did not traverse a replaceable intermediate entry. */
+internal fun templatePathLinkInside(file: Path, directory: Path,
     isOpaqueDirectoryLink: (BasicFileAttributes) -> Boolean = ::opaqueDirectoryLink): Path? {
     val absolute = file.toAbsolutePath().normalize()
     var current = absolute.root
@@ -45,15 +49,7 @@ internal fun templatePathLinkInside(file: Path, directory: Path, followOpaqueDir
         if (attributes.isSymbolicLink || opaque) {
             val physicalEntry = entry.parent.toRealPath().resolve(entry.fileName)
             if (physicalEntry.startsWith(directory)) return physicalEntry
-            if (opaque) {
-                require(followOpaqueDirectories) {
-                    OkScriptToolkitBundle.message("templateAsset.exportEnumOpaqueLink", physicalEntry)
-                }
-                // NIO exposes no junction target string. This mode checks the observable
-                // entry and final target, without claiming to inspect hidden intermediate hops.
-                current = entry.toRealPath()
-                continue
-            }
+            if (opaque) throw TemplateOpaqueDirectoryLinkException(physicalEntry)
             if (!visited.add(physicalEntry)) entry.toRealPath() // The final enum may not exist yet.
             val target = Files.readSymbolicLink(entry)
             current = if (target.isAbsolute) target.root else entry.parent

@@ -86,11 +86,19 @@ class PositionPublishFinalGuardTest {
             try {
                 holder.reserve(selected)
                 var checks = 0
-                val result = ConfigurablePositionPublisher.publish(format, positionPlan.target, false, ::positions, { root }) { actual ->
+                var collections = 0
+                var probes = 0
+                val result = ConfigurablePositionPublisher.publish(format, positionPlan.target, false, { collections++; positions() }, { root }) { actual ->
                     checks++
-                    requireReady(selected.validatePositionWrite({ root }, actual) { holder.covers(selected) })
+                    requireReady(selected.validatePositionWrite({ root }, {
+                        probes++
+                        assertEquals(1, collections, "the fresh probe follows the one collection used by this writer")
+                        WindowConfig()
+                    }, actual) { holder.covers(selected) })
                 }
                 assertEquals(1, checks)
+                assertEquals(1, collections)
+                assertEquals(1, probes)
                 assertEquals(emptyList(), result.errors)
                 assertEquals(emptyList(), result.conflicts)
                 assertEquals(positionPlan.outputFiles(), result.written)
@@ -120,12 +128,16 @@ class PositionPublishFinalGuardTest {
     }
 
     @Test
-    fun `the actual writer rechecks JSON and both Python paths after collect retargets an alias`() {
-        for (format in PositionPublisherService.Format.entries) {
+    fun `the actual writer rechecks JSON and both Python paths after collect or the fresh probe retargets an alias`() {
+        for (format in PositionPublisherService.Format.entries) for (duringProbe in listOf(false, true)) {
             val root = TestTmp.create("combined-collect-alias").toPath()
             val safe = Files.createDirectories(root.resolve("safe"))
             val runtime = Files.createDirectories(root.resolve("assets/templates"))
             val alias = TestFileLinks.createSymbolicLink(root.resolve("out"), safe)
+            fun retarget() {
+                Files.delete(alias)
+                Files.createSymbolicLink(alias, runtime)
+            }
             val positionPlan = PositionPublishPlan(format,
                 if (format == PositionPublisherService.Format.JSON) "out/positions.json" else "out", root)
             val selected = approve(template(root), positionPlan.outputFiles())
@@ -137,14 +149,16 @@ class PositionPublishFinalGuardTest {
                 val error = assertFailsWith<TemplatePublishValidationException> {
                     ConfigurablePositionPublisher.publish(format, positionPlan.target, false, {
                         collected = true
-                        Files.delete(alias)
-                        Files.createSymbolicLink(alias, runtime)
+                        if (!duringProbe) retarget()
                         positions()
                     }, { root }) { actual ->
                         checkedActualFiles = true
                         assertTrue(collected)
                         assertEquals(positionPlan.outputFiles(), actual)
-                        requireReady(selected.validatePositionWrite({ root }, actual) { holder.covers(selected) })
+                        requireReady(selected.validatePositionWrite({ root }, {
+                            if (duringProbe) retarget()
+                            WindowConfig()
+                        }, actual) { holder.covers(selected) })
                     }
                 }
                 assertTrue(checkedActualFiles)
@@ -200,8 +214,8 @@ class PositionPublishFinalGuardTest {
     }
 
     @Test
-    fun `the final guard also rechecks the project enum and reservation after collection`() {
-        for (change in listOf("project", "enum", "reservation")) {
+    fun `the final guard also rechecks the project enum and reservation after collection or the fresh probe`() {
+        for (change in listOf("project", "enum", "reservation")) for (duringProbe in listOf(false, true)) {
             val root = TestTmp.create("combined-collect-state").toPath()
             val other = TestTmp.create("combined-collect-other").toPath()
             var currentRoot = root
@@ -210,16 +224,22 @@ class PositionPublishFinalGuardTest {
             val holder = TemplatePublishReservationHolder()
             try {
                 holder.reserve(selected)
+                fun changeState() {
+                    when (change) {
+                        "project" -> currentRoot = other
+                        "enum" -> Files.writeString(root.resolve("Labels.py"), "external enum")
+                        else -> holder.close()
+                    }
+                }
                 val error = assertFailsWith<TemplatePublishValidationException> {
                     ConfigurablePositionPublisher.publish(positionPlan.format, positionPlan.target, false, {
-                        when (change) {
-                            "project" -> currentRoot = other
-                            "enum" -> Files.writeString(root.resolve("Labels.py"), "external enum")
-                            else -> holder.close()
-                        }
+                        if (!duringProbe) changeState()
                         positions()
                     }, { currentRoot }) { actual ->
-                        requireReady(selected.validatePositionWrite({ currentRoot }, actual) { holder.covers(selected) })
+                        requireReady(selected.validatePositionWrite({ currentRoot }, {
+                            if (duringProbe) changeState()
+                            WindowConfig()
+                        }, actual) { holder.covers(selected) })
                     }
                 }
                 when (change) {
@@ -259,12 +279,17 @@ class PositionPublishFinalGuardTest {
 
     @Test
     fun `collect cannot redirect an active Split source onto unchanged position paths within an existing reservation`() {
-        for (target in listOf("assets", "ok_tasks/assets")) for (format in PositionPublisherService.Format.entries) {
+        for (target in listOf("assets", "ok_tasks/assets")) for (format in PositionPublisherService.Format.entries)
+            for (duringProbe in listOf(false, true)) {
             val root = TestTmp.create("combined-collect-source-alias").toPath()
             val originalRuntime = Files.createDirectories(root.resolve("original-runtime"))
             Files.createDirectories(root.resolve("assets"))
             val source = TestFileLinks.createSymbolicLink(root.resolve("assets/templates"), originalRuntime)
             val output = Files.createDirectories(root.resolve("assets/positions"))
+            fun retarget() {
+                Files.delete(source)
+                Files.createSymbolicLink(source, output)
+            }
             val positionPlan = PositionPublishPlan(format,
                 if (format == PositionPublisherService.Format.JSON) "assets/positions/positions.json" else "assets/positions", root)
             val selected = approve(template(root, TemplateExportFormat.SPLIT).copy(targetName = target), positionPlan.outputFiles())
@@ -273,20 +298,99 @@ class PositionPublishFinalGuardTest {
                 holder.reserve(selected)
                 val error = assertFailsWith<TemplatePublishValidationException> {
                     ConfigurablePositionPublisher.publish(format, positionPlan.target, false, {
-                        Files.delete(source)
-                        Files.createSymbolicLink(source, output)
+                        if (!duringProbe) retarget()
                         positions()
                     }, { root }) { actual ->
                         assertTrue(TemplatePublishPolicy.outputPathsMatch(selected.approvedPositionOutputs, actual),
                             "the position paths themselves did not move")
                         assertTrue(holder.covers(selected), "the existing reservation alone cannot detect this source collision")
-                        requireReady(selected.validatePositionWrite({ root }, actual) { holder.covers(selected) })
+                        requireReady(selected.validatePositionWrite({ root }, {
+                            if (duringProbe) retarget()
+                            WindowConfig()
+                        }, actual) { holder.covers(selected) })
                     }
                 }
                 assertEquals(source, assertIs<TemplatePublishPolicy.Validation.PositionSplitConflict>(error.validation).folder)
                 positionPlan.outputFiles().forEach { assertFalse(Files.exists(it)) }
                 assertTrue(Files.list(output).use { !it.findAny().isPresent })
             } finally { holder.close() }
+        }
+    }
+
+    @Test
+    fun `fresh configuration after collection rejects changed sources and failed probes before any position write`() {
+        for (format in PositionPublisherService.Format.entries) for (change in listOf("colliding", "safe", "disabled", "unknown")) {
+            val root = TestTmp.create("combined-collect-config").toPath()
+            val configFile = Files.writeString(root.resolve("config.py"), "# configuration can depend on imported modules or the environment\n")
+            val configText = Files.readString(configFile)
+            val positionPlan = PositionPublishPlan(format,
+                if (format == PositionPublisherService.Format.JSON) "generated/positions.json" else "generated", root)
+            val selected = approve(template(root), positionPlan.outputFiles())
+            var currentConfig: WindowConfig? = WindowConfig()
+            var collections = 0
+            var probes = 0
+            val holder = TemplatePublishReservationHolder()
+            try {
+                holder.reserve(selected)
+                val error = assertFailsWith<TemplatePublishValidationException> {
+                    ConfigurablePositionPublisher.publish(format, positionPlan.target, false, {
+                        collections++
+                        currentConfig = when (change) {
+                            "colliding" -> WindowConfig(templateFolder = "generated", templateFolderDeclared = true)
+                            "safe" -> WindowConfig(templateFolder = "another-source", templateFolderDeclared = true)
+                            "disabled" -> WindowConfig(templateFolderDeclared = true)
+                            else -> null
+                        }
+                        positions()
+                    }, { root }) { actual ->
+                        requireReady(selected.validatePositionWrite({ root }, {
+                            probes++
+                            assertEquals(1, collections)
+                            currentConfig
+                        }, actual) { holder.covers(selected) })
+                    }
+                }
+                assertEquals(if (change == "unknown") TemplatePublishPolicy.Validation.PositionConfigUnavailable
+                    else TemplatePublishPolicy.Validation.PositionOutputsChanged, error.validation)
+                assertEquals(1, collections)
+                assertEquals(1, probes)
+                assertEquals(configText, Files.readString(configFile), "the fresh probe also detects changes not present in config.py bytes")
+                positionPlan.outputFiles().forEach { assertFalse(Files.exists(it)) }
+            } finally { holder.close() }
+        }
+    }
+
+    @Test
+    fun `source changes during overwrite confirmation cannot replace the first approved source set`() {
+        for (format in PositionPublisherService.Format.entries) for (source in listOf("generated", "another-source")) {
+            val root = TestTmp.create("combined-confirm-config").toPath()
+            Files.createDirectories(root.resolve("generated"))
+            val positionPlan = PositionPublishPlan(format,
+                if (format == PositionPublisherService.Format.JSON) "generated/positions.json" else "generated", root)
+            positionPlan.outputFiles().forEach { Files.writeString(it, "manual position content") }
+            val selected = approve(template(root), positionPlan.outputFiles())
+            var config = WindowConfig()
+            var validation: TemplatePublishPolicy.Validation = TemplatePublishPolicy.Validation.Ready
+            var collections = 0
+            var probes = 0
+            var confirmations = 0
+            val result = publishPositionsWithConfirmation({
+                validation = selected.validateBeforeWrite({ root }, { probes++; config }, positionPlan.outputFiles())
+                validation == TemplatePublishPolicy.Validation.Ready
+            }, { overwrite ->
+                ConfigurablePositionPublisher.publish(format, positionPlan.target, overwrite,
+                    { collections++; positions() }, { root }) { error("the source change must stop preparation before this write") }
+            }, { it.conflicts.isNotEmpty() }, {
+                confirmations++
+                config = WindowConfig(templateFolder = source, templateFolderDeclared = true)
+                true
+            })
+            assertNull(result)
+            assertEquals(TemplatePublishPolicy.Validation.PositionOutputsChanged, validation)
+            assertEquals(1, collections)
+            assertEquals(2, probes)
+            assertEquals(1, confirmations)
+            positionPlan.outputFiles().forEach { assertEquals("manual position content", Files.readString(it)) }
         }
     }
 }

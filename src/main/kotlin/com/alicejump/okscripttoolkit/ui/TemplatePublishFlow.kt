@@ -65,6 +65,9 @@ internal data class TemplatePublishPlan(
         }
         if (approvedPositionOutputs.isNotEmpty() && resolvedPositions != approvedPositionOutputs)
             return TemplatePublishPolicy.Validation.PositionOutputsChanged
+        val currentSources = TemplatePublishPolicy.protectedSplitFolders(root, config)
+        if (approvedPositionOutputs.isNotEmpty() && config != null && currentSources != approvedSplitFolders)
+            return TemplatePublishPolicy.Validation.PositionOutputsChanged
         val enumPath = enumFile?.let(Path::of)
         val positionValidation = TemplatePublishPolicy.validatePositionPaths(root, resolvedPositions, config, templateOutputs())
         if (positionValidation != TemplatePublishPolicy.Validation.Ready) return positionValidation
@@ -77,21 +80,26 @@ internal data class TemplatePublishPlan(
             if (!runCatching { TemplatePublishPolicy.outputPathsMatch(resolvedPositions, checkedPositionOutputs) }.getOrDefault(false))
                 return TemplatePublishPolicy.Validation.PositionOutputsChanged
             if (reuseFor(currentRoot()) == null) return TemplatePublishPolicy.Validation.ProjectChanged
-            approvePositionOutputs(resolvedPositions, TemplatePublishPolicy.protectedSplitFolders(root, config))
+            approvePositionOutputs(resolvedPositions, currentSources)
         }
         return validation
     }
 
-    /** The position writer calls this after collection; no new probe or dialog can move the checked write boundary. */
-    fun validatePositionWrite(currentRoot: () -> Path?, actualFiles: List<Path>,
+    /** A fresh probe precedes these final synchronous guards; no later probe or dialog can move the write boundary. */
+    fun validatePositionWrite(currentRoot: () -> Path?, readConfig: () -> WindowConfig?, actualFiles: List<Path>,
                               reservationCovers: () -> Boolean): TemplatePublishPolicy.Validation {
         if (reuseFor(currentRoot()) == null) return TemplatePublishPolicy.Validation.ProjectChanged
+        val config = readConfig()
+        if (reuseFor(currentRoot()) == null) return TemplatePublishPolicy.Validation.ProjectChanged
+        if (config == null) return TemplatePublishPolicy.Validation.PositionConfigUnavailable
+        val currentSources = TemplatePublishPolicy.protectedSplitFolders(root, config)
+        if (currentSources != approvedSplitFolders) return TemplatePublishPolicy.Validation.PositionOutputsChanged
         val enumPath = enumFile?.let(Path::of)
         if (enumPath != null && !templateEnumRevisionMatches(enumPath, expectedEnumRevision, enumPhysicalPath))
             return TemplatePublishPolicy.Validation.EnumChanged(enumPath)
         if (!runCatching { TemplatePublishPolicy.outputPathsMatch(approvedPositionOutputs, actualFiles) && reservationCovers() }.getOrDefault(false))
             return TemplatePublishPolicy.Validation.PositionOutputsChanged
-        val validation = TemplatePublishPolicy.validatePositionPaths(approvedPositionOutputs, approvedSplitFolders, templateOutputs())
+        val validation = TemplatePublishPolicy.validatePositionPaths(approvedPositionOutputs, currentSources, templateOutputs())
         if (validation != TemplatePublishPolicy.Validation.Ready) return validation
         if (!runCatching { TemplatePublishPolicy.outputPathsMatch(approvedPositionOutputs, actualFiles) }.getOrDefault(false))
             return TemplatePublishPolicy.Validation.PositionOutputsChanged
@@ -281,6 +289,18 @@ internal object TemplatePublishFlow {
                             approvePositionOutputs: (List<TemplatePublishPolicy.OutputPath>, List<Path>) -> Unit = { _, _ -> }): TemplatePublishPolicy.Validation =
         plan.validateBeforeWrite({ project.service<OkProjectDataService>().rootPath() }, { probeConfig(project, plan.root) },
             positionOutputs, approvePositionOutputs)
+
+    /** Collect has finished. Probe once, then finish all path/version checks synchronously before returning to the writer. */
+    fun validatePositionWrite(project: Project, plan: TemplatePublishPlan, actualFiles: List<Path>,
+                              reservationCovers: () -> Boolean): TemplatePublishPolicy.Validation? {
+        if (plan.reuseFor(project.service<OkProjectDataService>().rootPath()) == null)
+            return TemplatePublishPolicy.Validation.ProjectChanged
+        var config: WindowConfig? = null
+        if (!ProgressManager.getInstance().runProcessWithProgressSynchronously({
+            config = probeConfig(project, plan.root)
+        }, message("templateAsset.exportProbeConfig"), true, project)) return null
+        return plan.validatePositionWrite({ project.service<OkProjectDataService>().rootPath() }, { config }, actualFiles, reservationCovers)
+    }
 
     /** Resolve every remaining template decision before a combined publish can write any positions. */
     fun prepareBeforeWrite(project: Project, initial: TemplatePublishPlan, allowProjectChange: Boolean,

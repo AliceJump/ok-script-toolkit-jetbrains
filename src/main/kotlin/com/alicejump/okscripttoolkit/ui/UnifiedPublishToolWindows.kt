@@ -143,9 +143,9 @@ private object UnifiedPublishController {
                 { PositionPublishFlow.configure(project, selection.rect, selection.point) },
                 { plan, beforeWrite -> PositionPublishFlow.publish(project, selection.rect, selection.point, plan, beforeWrite) { files ->
                     val template = preparedTemplate
-                    val validation = template?.validatePositionWrite({ project.service<OkProjectDataService>().rootPath() }, files,
-                        { reservations.covers(template) }) ?: TemplatePublishPolicy.Validation.Ready
-                    if (validation != TemplatePublishPolicy.Validation.Ready) TemplatePublishFlow.showBlocked(project, validation)
+                    val validation = if (template == null) TemplatePublishPolicy.Validation.Ready else
+                        TemplatePublishFlow.validatePositionWrite(project, template, files) { reservations.covers(template) }
+                    if (validation != null && validation != TemplatePublishPolicy.Validation.Ready) TemplatePublishFlow.showBlocked(project, validation)
                     validation == TemplatePublishPolicy.Validation.Ready
                 } },
                 {
