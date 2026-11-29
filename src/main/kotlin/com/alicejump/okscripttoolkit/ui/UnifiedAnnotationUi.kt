@@ -100,7 +100,7 @@ internal fun annotationCanvasFit(sourceWidth: Int, sourceHeight: Int, availableW
     )
 }
 
-private data class UnifiedShape(
+internal data class UnifiedShape(
     val id: Int,
     val name: String,
     val x: Int,
@@ -108,6 +108,10 @@ private data class UnifiedShape(
     val w: Int,
     val h: Int,
 )
+
+internal fun annotationFocusShape(shapes: List<UnifiedShape>, name: String, annotationId: Int? = null): UnifiedShape? =
+    if (annotationId == null) shapes.firstOrNull { it.name == name }
+    else shapes.singleOrNull { it.id == annotationId && it.name == name }
 
 private fun UnifiedShape.toMergeShape() = MergeShape(id, name, x, y, w, h)
 private fun MergeShape.toUnifiedShape() = UnifiedShape(id, name, x, y, w, h)
@@ -576,14 +580,14 @@ class UnifiedAnnotationPanel(
     val hasUnsavedChanges: Boolean get() = sessions.values.any { it.dirty }
     val focusedComponent: JComponent get() = canvas
 
-    internal fun focusResource(target: AnnotationKind, name: String) {
+    internal fun focusResource(target: AnnotationKind, name: String, annotationId: Int? = null) {
         switchKind(target)
         templateMode.isSelected = target == AnnotationKind.TEMPLATE
         rectMode.isSelected = target == AnnotationKind.RECT
         pointMode.isSelected = target == AnnotationKind.POINT
-        canvas.focusResource(name)
+        canvas.focusResource(name, annotationId)
         syncRows()
-        SwingUtilities.invokeLater { if (!disposed) canvas.focusResource(name) }
+        SwingUtilities.invokeLater { if (!disposed) canvas.focusResource(name, annotationId) }
     }
 
     fun showImage(nextImages: List<TemplateImage>, index: Int) {
@@ -856,8 +860,12 @@ class UnifiedAnnotationPanel(
         }
 
         fun selectedIds(): Set<Int> = selected.toSet()
-        fun focusResource(name: String) {
-            val shape = shapes().firstOrNull { it.name == name } ?: return
+        fun focusResource(name: String, annotationId: Int? = null) {
+            val shape = annotationFocusShape(shapes(), name, annotationId)
+            if (shape == null) {
+                if (annotationId != null) { selected.clear(); repaint() }
+                return
+            }
             hidden.getValue(kind).remove(name)
             selected.clear(); selected += shape.id
             if (kind != AnnotationKind.POINT) scale = max(fitScale, minOf(scale,

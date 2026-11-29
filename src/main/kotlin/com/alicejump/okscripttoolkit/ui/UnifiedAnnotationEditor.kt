@@ -60,7 +60,8 @@ class AnnotationEditor(project: Project, private val file: AnnotationEditorFile)
     override fun getFile(): VirtualFile = file
     override fun dispose() = panel.dispose()
     fun showImage(images: List<TemplateImage>, index: Int) = panel.showImage(images, index)
-    internal fun focusResource(kind: AnnotationKind, name: String) = panel.focusResource(kind, name)
+    internal fun focusResource(kind: AnnotationKind, name: String, annotationId: Int? = null) =
+        panel.focusResource(kind, name, annotationId)
 }
 
 internal fun openUnifiedAnnotationEditor(project: Project, images: List<TemplateImage>, index: Int) {
@@ -75,7 +76,7 @@ internal fun openResourceAnnotationEditor(project: Project, kind: ResourceKind, 
     CompletableFuture.supplyAsync {
         val resource = ResourceAuthoring.find(project, kind, name) ?: return@supplyAsync null
         val images = ResourceAuthoring.templates(project)?.listImages().orEmpty()
-        val target = RuntimeTemplateSources.originalNavigation(resource.imagePath, images.map { it.file.toPath() })
+        val target = RuntimeTemplateSources.originalNavigation(resource.imagePath, images.map { it.file.toPath() }, resource.annotationId)
             ?: return@supplyAsync null
         val original = if (target.annotationIndex == null) {
             LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target.image) ?: return@supplyAsync null
@@ -104,7 +105,7 @@ internal fun openResourceAnnotationEditor(project: Project, kind: ResourceKind, 
                     ResourceKind.TEMPLATE -> AnnotationKind.TEMPLATE
                     ResourceKind.RECT -> AnnotationKind.RECT
                     ResourceKind.POINT -> AnnotationKind.POINT
-                }, name)
+                }, name, target.focusAnnotationId)
             }
         }
     } }

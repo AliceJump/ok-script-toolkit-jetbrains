@@ -78,6 +78,7 @@ data class FeatureTemplate(
     val height: Int,
     val sourceRoot: Path? = null,
     val referenceGeometry: SplitTemplateFormat.Geometry? = null,
+    val sourceAnnotationId: Int? = null,
 )
 data class EffectEntry(val id: String, val description: String, val category: String)
 
@@ -134,7 +135,7 @@ class OkProjectDataService(private val project: Project) {
     private val okTemplateCocoCache = ConcurrentHashMap<OkTemplateCocoKey, OkTemplateCocoResult>()
     private val okTemplateCocoMissCache = ConcurrentHashMap<OkTemplateCocoKey, Long>()
 
-    fun findOkTemplateCocoEntry(name: String): Pair<Path, IntArray>? {
+    fun findOkTemplateCocoEntry(name: String): RuntimeTemplateSources.OriginalTemplate? {
         val root = rootPath()?.toAbsolutePath()?.normalize() ?: return null
         val directory = settings().okTemplatesDirectory()
         val runtime = feature(name)
@@ -151,7 +152,7 @@ class OkProjectDataService(private val project: Project) {
             val key = OkTemplateCocoKey(sourceRoot, templatesDir, name)
             okTemplateCocoCache[key]?.let { cached ->
                 if (System.currentTimeMillis() - cached.resolvedAt < 30_000L && Files.isRegularFile(cached.imagePath)) {
-                    return cached.imagePath to cached.bbox
+                    return RuntimeTemplateSources.OriginalTemplate(cached.imagePath, cached.bbox)
                 }
             }
             val miss = okTemplateCocoMissCache[key]
@@ -160,7 +161,7 @@ class OkProjectDataService(private val project: Project) {
             if (entry != null) {
                 okTemplateCocoCache[key] = OkTemplateCocoResult(entry.first, entry.second, System.currentTimeMillis())
                 okTemplateCocoMissCache.remove(key)
-                return entry
+                return RuntimeTemplateSources.OriginalTemplate(entry.first, entry.second)
             }
             okTemplateCocoMissCache[key] = System.currentTimeMillis()
         }

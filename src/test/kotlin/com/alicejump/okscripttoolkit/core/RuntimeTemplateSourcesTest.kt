@@ -98,8 +98,8 @@ class RuntimeTemplateSourcesTest {
         png(folder.resolve("button_20x12_2_4.png"), 4, 4)
         val split = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
         val original = assertNotNull(RuntimeTemplateSources.originalForSplit(split, listOf(authoring, custom)))
-        assertEquals(root.resolve("ok_templates/original.png"), original.first)
-        assertEquals(listOf(2, 4, 4, 4), original.second.toList())
+        assertEquals(root.resolve("ok_templates/original.png"), original.imagePath)
+        assertEquals(listOf(2, 4, 4, 4), original.bbox.toList())
     }
 
     @Test
@@ -110,8 +110,8 @@ class RuntimeTemplateSourcesTest {
         png(folder.resolve("button_20x12_2_3.png"), 4, 2)
         val template = RuntimeTemplateSources.loadSplit(folder, root.resolve("ok_tasks")).getValue("button")
         val original = assertNotNull(RuntimeTemplateSources.originalForSplit(template, listOf(authoring)))
-        assertEquals(root.resolve("ok_templates/original.png"), original.first)
-        assertEquals(listOf(2, 3, 4, 2), original.second.toList())
+        assertEquals(root.resolve("ok_templates/original.png"), original.imagePath)
+        assertEquals(listOf(2, 3, 4, 2), original.bbox.toList())
         source(root, x = 7) // The user moved the authoring box after publishing.
         assertNull(RuntimeTemplateSources.originalForSplit(template, listOf(authoring)))
         assertEquals(listOf(7, 3, 4, 2), assertNotNull(RuntimeTemplateSources.original("button", root, "ok_templates")).second.toList(),
@@ -120,7 +120,7 @@ class RuntimeTemplateSourcesTest {
         png(folder.resolve("button_20x12_7_3.png"), 4, 2)
         val republished = RuntimeTemplateSources.loadSplit(folder, root.resolve("ok_tasks")).getValue("button")
         val edited = assertNotNull(RuntimeTemplateSources.originalForSplit(republished, listOf(authoring)))
-        assertEquals(listOf(7, 3, 4, 2), edited.second.toList())
+        assertEquals(listOf(7, 3, 4, 2), edited.bbox.toList())
         png(root.resolve("ok_templates/original.png"), 24, 16)
         assertNull(RuntimeTemplateSources.originalForSplit(republished, listOf(authoring)),
             "even the only candidate must match the actual reference image dimensions")
@@ -142,7 +142,7 @@ class RuntimeTemplateSourcesTest {
         png(folder.resolve("button_20x12_2_3.png"), 4, 2)
         val feature = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
         assertEquals(root.resolve("ok_templates/original.png"),
-            assertNotNull(RuntimeTemplateSources.originalForSplit(feature, listOf(main, custom))).first)
+            assertNotNull(RuntimeTemplateSources.originalForSplit(feature, listOf(main, custom))).imagePath)
         Files.delete(root.resolve("ok_templates/original.png"))
         assertNull(RuntimeTemplateSources.originalForSplit(feature, listOf(main, custom)),
             "the only surviving image has a different box and must not be guessed")
@@ -164,7 +164,7 @@ class RuntimeTemplateSourcesTest {
         png(folder.resolve("button_20x12_2_3.png"), 4, 2)
         val feature = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
         assertEquals(root.resolve("ok_templates/original.png"),
-            assertNotNull(RuntimeTemplateSources.originalForSplit(feature, listOf(authoring))).first)
+            assertNotNull(RuntimeTemplateSources.originalForSplit(feature, listOf(authoring))).imagePath)
     }
 
     @Test
@@ -176,12 +176,12 @@ class RuntimeTemplateSourcesTest {
         png(folder.resolve("button_20x12_7_3.png"), 4, 2)
         val template = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
         val selected = assertNotNull(RuntimeTemplateSources.originalForSplit(template, listOf(main, custom)))
-        assertEquals(root.resolve("ok_tasks/ok_templates/original.png"), selected.first)
-        val viewOnly = assertNotNull(RuntimeTemplateSources.originalNavigation(selected.first,
+        assertEquals(root.resolve("ok_tasks/ok_templates/original.png"), selected.imagePath)
+        val viewOnly = assertNotNull(RuntimeTemplateSources.originalNavigation(selected.imagePath,
             listOf(root.resolve("ok_templates/original.png"))))
-        assertEquals(selected.first.toAbsolutePath(), viewOnly.image)
+        assertEquals(selected.imagePath.toAbsolutePath(), viewOnly.image)
         assertNull(viewOnly.annotationIndex, "a custom original must not enter the main project's annotation services")
-        val editable = assertNotNull(RuntimeTemplateSources.originalNavigation(selected.first, listOf(selected.first)))
+        val editable = assertNotNull(RuntimeTemplateSources.originalNavigation(selected.imagePath, listOf(selected.imagePath)))
         assertEquals(0, editable.annotationIndex)
         source(root, x = 7)
         assertNull(RuntimeTemplateSources.originalForSplit(template, listOf(main, custom)))

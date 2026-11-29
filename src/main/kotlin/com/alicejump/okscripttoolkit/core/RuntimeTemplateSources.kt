@@ -9,14 +9,15 @@ import javax.imageio.ImageIO
 /** Main-project features win over custom scripts; Split wins over COCO within one source. */
 object RuntimeTemplateSources {
     data class Source(val root: Path, val cocoFiles: List<Path>, val splitFolder: Path?)
-    data class OriginalNavigation(val image: Path, val annotationIndex: Int?)
+    data class OriginalTemplate(val imagePath: Path, val bbox: IntArray, val annotationId: Int? = null)
+    data class OriginalNavigation(val image: Path, val annotationIndex: Int?, val focusAnnotationId: Int? = null)
 
     /** Only images owned by the current editor can enter its shared authoring services. */
-    fun originalNavigation(original: Path, editableImages: List<Path>): OriginalNavigation? {
+    fun originalNavigation(original: Path, editableImages: List<Path>, focusAnnotationId: Int? = null): OriginalNavigation? {
         if (!Files.isRegularFile(original)) return null
         val image = original.toAbsolutePath().normalize()
         val index = editableImages.indexOfFirst { it.toAbsolutePath().normalize() == image }.takeIf { it >= 0 }
-        return OriginalNavigation(image, index)
+        return OriginalNavigation(image, index, focusAnnotationId)
     }
 
     fun resolve(root: Path, cocoFiles: List<Path>, folder: String?, folderDeclared: Boolean, preferredCoco: Path? = null): List<Source> {
@@ -115,7 +116,9 @@ object RuntimeTemplateSources {
                     if (packed[2] <= 0 || packed[3] <= 0) continue
                     packed
                 }
-                result += FeatureTemplate(name, file.parent.resolve(image).normalize(), bbox, bbox[2], bbox[3], sourceRoot)
+                val annotationId = annotation.path("id").takeIf { it.isIntegralNumber && it.canConvertToInt() }?.asInt()
+                result += FeatureTemplate(name, file.parent.resolve(image).normalize(), bbox, bbox[2], bbox[3], sourceRoot,
+                    sourceAnnotationId = annotationId)
             }
             result
         }.getOrDefault(emptyList())
@@ -129,7 +132,7 @@ object RuntimeTemplateSources {
     }
 
     /** A crop's output directory says nothing about the original authoring directory. */
-    fun originalForSplit(feature: FeatureTemplate, authoringFiles: List<Path>): Pair<Path, IntArray>? {
+    fun originalForSplit(feature: FeatureTemplate, authoringFiles: List<Path>): OriginalTemplate? {
         val geometry = feature.referenceGeometry ?: return null
         val candidates = authoringFiles.flatMap { file -> cocoEntries(file, file.parent, useSplitGeometry = true) }
             .filter { it.name == feature.name && Files.isRegularFile(it.imagePath) }
@@ -151,6 +154,10 @@ object RuntimeTemplateSources {
                         }
                     }.getOrDefault(false)
             }
-        return matches.singleOrNull()?.let { it.imagePath to it.bbox }
+        return matches.singleOrNull()?.let {
+            // The editor must select this exact source row, even when another row shares its name.
+            val annotationId = it.sourceAnnotationId ?: return null
+            OriginalTemplate(it.imagePath, it.bbox, annotationId)
+        }
     }
 }
