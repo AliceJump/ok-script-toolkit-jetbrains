@@ -89,6 +89,7 @@ class OkDataChangeService(private val project: Project) : Disposable {
 
         fun exact(value: String): String = value.replace('\\', '/').trim('/')
 
+        if (handleRuntimeConfigChange(rel) { dataService.ensureCocoFeatureProbed(force = true) }) return false
         if (dirMatches(settings.langDirectory(), ".json")) return true
         if (dirMatches(settings.poDirectory(), ".po")) return true
         if (dirMatches(settings.characterSkillsDirectory(), ".json")) return true
@@ -112,10 +113,6 @@ class OkDataChangeService(private val project: Project) : Disposable {
                 samePath(java.nio.file.Paths.get(normalized), root.resolve(settings.okTemplatesDirectory()).resolve(file))
             }) return true
 
-        if (rel == "config.py" || rel == "src/config.py") {
-            dataService.ensureCocoFeatureProbed(force = true)
-            return false
-        }
         if (dirMatches("assets/images", ".png") || dirMatches("ok_tasks/assets/images", ".png")) return true
         val templatesPath = CocoAnnotationData.templateDir(root?.toString() ?: basePath, settings.okTemplatesDirectory())
         if (isTemplateImageChange(java.nio.file.Paths.get(normalized), templatesPath)) return true
@@ -149,4 +146,11 @@ class OkDataChangeService(private val project: Project) : Disposable {
     }
 
     private fun isWindows(): Boolean = System.getProperty("os.name").lowercase().contains("win")
+}
+
+/** Configuration has priority even when its parent is also the active Split directory. */
+internal fun handleRuntimeConfigChange(relativePath: String, reProbe: () -> Unit): Boolean {
+    if (relativePath != "config.py" && relativePath != "src/config.py") return false
+    reProbe()
+    return true
 }

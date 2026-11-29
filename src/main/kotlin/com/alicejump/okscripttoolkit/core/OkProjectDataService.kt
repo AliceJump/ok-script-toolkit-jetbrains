@@ -1,20 +1,24 @@
 package com.alicejump.okscripttoolkit.core
 
+import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import com.alicejump.okscripttoolkit.settings.OkScriptToolkitSettings
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.intellij.DynamicBundle
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.components.Service
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.util.ui.UIUtil
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
@@ -24,6 +28,45 @@ import kotlin.io.path.readText
 private val JSON = ObjectMapper()
 private val LOCALE_ORDER = listOf("zh_CN", "zh_TW", "en_US", "ja_JP", "ko_KR", "es_ES")
 private const val SCAN_THROTTLE_MS = 300L
+
+/** Reserve the next probe before releasing the current one, so forced refreshes cannot be lost. */
+internal class ConfigProbeQueue {
+    private var runningRoot: String? = null
+    private var latestRoot: String? = null
+    private val forcedRoots = mutableSetOf<String>()
+
+    @Synchronized
+    fun request(root: String, force: Boolean, resolvedRoot: String?): Boolean {
+        latestRoot = root
+        if (runningRoot != null) {
+            if (force) forcedRoots.add(root)
+            return false
+        }
+        if (!force && resolvedRoot == root) return false
+        runningRoot = root
+        return true
+    }
+
+    @Synchronized
+    fun finish(root: String): String? {
+        check(runningRoot == root)
+        val next = latestRoot?.takeIf { it != root || it in forcedRoots }
+        forcedRoots.clear()
+        runningRoot = next
+        return next
+    }
+}
+
+internal fun splitWatchedFiles(folder: Path, enumerate: (Path) -> List<Path> = { directory ->
+    Files.list(directory).use { files -> files.filter { Files.isRegularFile(it) }.toList() }
+}): List<Path> {
+    if (!Files.isDirectory(folder)) return emptyList()
+    return try {
+        listOf(folder) + enumerate(folder)
+    } catch (error: NoSuchFileException) {
+        if (Files.notExists(folder)) emptyList() else throw error
+    }
+}
 
 data class LangNode(val value: String, val type: String)
 data class LangEntry(val module: String, val key: String, val locales: Map<String, LangNode>)
@@ -53,6 +96,7 @@ class OkProjectDataService(private val project: Project) {
     private var snapshot = Snapshot(emptyMap(), emptyMap(), emptyMap(), emptyMap(), -1L, -1L)
     private val fileStamps = ConcurrentHashMap<Path, Long>()
     private val lastRefreshAttempt = AtomicLong(0L)
+    private val splitLoadDiagnostics = ConcurrentHashMap<Path, String>()
 
     fun modules(): List<String> = current().modules.keys.sorted()
 
@@ -157,8 +201,8 @@ class OkProjectDataService(private val project: Project) {
     @Volatile
     private var probedWindow: Pair<String, WindowConfig?>? = null
 
-    /** 后台探测是否在跑 —— 避免每次访问都拉起一个 Python 进程。 */
-    private val cocoProbeRunning = AtomicBoolean(false)
+    /** 合并并发探测；配置变更发生于探测期间时，完成后仍会重探一次。 */
+    private val cocoProbes = ConfigProbeQueue()
 
     /**
      * 运行时模板库的候选计划（同步）。
@@ -214,25 +258,30 @@ class OkProjectDataService(private val project: Project) {
     fun ensureCocoFeatureProbed(force: Boolean = false) {
         val root = rootPath()?.toString().orEmpty()
         if (root.isBlank()) return
-        if (!force && probedWindow?.first == root) return
-        if (!cocoProbeRunning.compareAndSet(false, true)) return
+        if (cocoProbes.request(root, force, probedWindow?.first)) startCocoFeatureProbe(root)
+    }
 
-        val pythonPath = ScreenshotCapture.detectPythonPath(root, project)
-        // `probeWindowConfig` 是**实例方法**（`detectPythonPath` / `detectProjectDir` 才是
-        // companion 成员），所以这里要建一个实例 —— 相比它内部拉起的 Python 进程，
-        // 这点开销可以忽略。
-        val capture = ScreenshotCapture(project)
+    private fun startCocoFeatureProbe(root: String) {
         CompletableFuture.supplyAsync {
-            runCatching { capture.probeWindowConfig(root, pythonPath) }.getOrNull()
+            runCatching {
+                val pythonPath = ScreenshotCapture.detectPythonPath(root, project)
+                ScreenshotCapture(project).probeWindowConfig(root, pythonPath)
+            }.getOrNull()
         }.whenComplete { config, _ ->
-            probedWindow = root to config
-            cocoProbeRunning.set(false)
+            val currentRoot = !project.isDisposed && rootPath()?.toString() == root
+            if (currentRoot) probedWindow = root to config
+            val nextRoot = cocoProbes.finish(root)
             if (project.isDisposed) return@whenComplete
-            // 路径可能变了 → 作废快照并广播，让面板下一次访问拿到新库
-            invalidate()
-            UIUtil.invokeLaterIfNeeded {
-                project.messageBus.syncPublisher(OkDataChangeService.TOPIC).dataChanged()
+            if (currentRoot) {
+                // Only a result for the current project root can replace its cache or trigger a refresh.
+                invalidate()
+                UIUtil.invokeLaterIfNeeded {
+                    if (!project.isDisposed && rootPath()?.toString() == root) {
+                        project.messageBus.syncPublisher(OkDataChangeService.TOPIC).dataChanged()
+                    }
+                }
             }
+            if (nextRoot != null) startCocoFeatureProbe(nextRoot)
         }
     }
 
@@ -256,6 +305,7 @@ class OkProjectDataService(private val project: Project) {
         snapshot = Snapshot(modules, po, features, effects, stamp, settingsStamp)
     }
 
+    @Synchronized
     fun invalidate() {
         okTemplateCocoCache.clear()
         okTemplateCocoMissCache.clear()
@@ -288,10 +338,7 @@ class OkProjectDataService(private val project: Project) {
             if (coco.isRegularFile()) files.add(coco)
         }
         for (folder in splitTemplateFolders()) {
-            if (Files.isDirectory(folder)) {
-                files.add(folder) // Add/remove events change the directory stamp too.
-                Files.list(folder).use { entries -> entries.filter { Files.isRegularFile(it) }.forEach(files::add) }
-            }
+            files.addAll(splitWatchedFiles(folder)) // Include the directory stamp for add/remove events.
         }
         return files
     }
@@ -370,8 +417,26 @@ class OkProjectDataService(private val project: Project) {
         return result
     }
 
-    private fun loadFeatures(root: Path): Map<String, FeatureTemplate> =
-        RuntimeTemplateSources.load(runtimeTemplateSources(root))
+    private fun loadFeatures(root: Path): Map<String, FeatureTemplate> {
+        val failures = linkedMapOf<Path, Throwable>()
+        val features = RuntimeTemplateSources.load(runtimeTemplateSources(root)) { folder, error ->
+            failures[folder.toAbsolutePath().normalize()] = error
+        }
+        splitLoadDiagnostics.keys.removeIf { it !in failures }
+        for ((folder, error) in failures) {
+            val reason = error.message ?: error.javaClass.simpleName
+            if (splitLoadDiagnostics.put(folder, reason) == reason) continue
+            LOG.warn("Could not load Split templates from $folder", error)
+            UIUtil.invokeLaterIfNeeded {
+                if (!project.isDisposed && splitLoadDiagnostics[folder] == reason) {
+                    NotificationGroupManager.getInstance().getNotificationGroup("okScriptToolkit")
+                        .createNotification(OkScriptToolkitBundle.message("templateAsset.splitLoadFailed", folder, reason),
+                            NotificationType.WARNING).notify(project)
+                }
+            }
+        }
+        return features
+    }
 
     private fun loadEffects(file: Path): Map<String, EffectEntry> {
         if (!file.isRegularFile()) return emptyMap()
@@ -379,6 +444,7 @@ class OkProjectDataService(private val project: Project) {
     }
 
     companion object {
+        private val LOG = Logger.getInstance(OkProjectDataService::class.java)
         fun parsePo(text: String): List<Pair<String, String>> {
             val entries = mutableListOf<Pair<String, String>>()
             var msgid: String? = null

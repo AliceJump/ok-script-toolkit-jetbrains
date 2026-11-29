@@ -77,7 +77,10 @@ internal fun openResourceAnnotationEditor(project: Project, kind: ResourceKind, 
         val images = ResourceAuthoring.templates(project)?.listImages().orEmpty()
         val target = RuntimeTemplateSources.originalNavigation(resource.imagePath, images.map { it.file.toPath() })
             ?: return@supplyAsync null
-        images to target
+        val original = if (target.annotationIndex == null) {
+            LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target.image) ?: return@supplyAsync null
+        } else null
+        Triple(images, target, original)
     }.whenComplete { result, error -> SwingUtilities.invokeLater {
         if (project.isDisposed) return@invokeLater
         if (error != null || result == null) {
@@ -85,16 +88,10 @@ internal fun openResourceAnnotationEditor(project: Project, kind: ResourceKind, 
                 .createNotification(AnnotationUiBundle.message("preview.resourceMissing", name), NotificationType.WARNING).notify(project)
             return@invokeLater
         }
-        val (images, target) = result
+        val (images, target, original) = result
         val index = target.annotationIndex
         if (index == null) {
-            val original = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target.image)
-            if (original == null) {
-                NotificationGroupManager.getInstance().getNotificationGroup("okScriptToolkit")
-                    .createNotification(AnnotationUiBundle.message("preview.resourceMissing", name), NotificationType.WARNING).notify(project)
-                return@invokeLater
-            }
-            FileEditorManager.getInstance(project).openFile(original, true)
+            FileEditorManager.getInstance(project).openFile(checkNotNull(original), true)
             NotificationGroupManager.getInstance().getNotificationGroup("okScriptToolkit")
                 .createNotification(AnnotationUiBundle.message("preview.originalViewOnly"), NotificationType.INFORMATION).notify(project)
             return@invokeLater

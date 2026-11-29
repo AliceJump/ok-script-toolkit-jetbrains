@@ -8,6 +8,7 @@ import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -102,7 +103,7 @@ class RuntimeTemplateSourcesTest {
     }
 
     @Test
-    fun `main authoring exported to custom target still resolves its original and current box`() {
+    fun `changed authoring box requires re-export before Split original lookup matches again`() {
         val root = TestTmp.create("runtime-split-origin").toPath()
         val authoring = source(root)
         val folder = root.resolve("ok_tasks/assets/templates")
@@ -112,10 +113,58 @@ class RuntimeTemplateSourcesTest {
         assertEquals(root.resolve("ok_templates/original.png"), original.first)
         assertEquals(listOf(2, 3, 4, 2), original.second.toList())
         source(root, x = 7) // The user moved the authoring box after publishing.
-        val edited = assertNotNull(RuntimeTemplateSources.originalForSplit(template, listOf(authoring)))
-        assertEquals(listOf(7, 3, 4, 2), edited.second.toList())
-        Files.delete(root.resolve("ok_templates/original.png"))
         assertNull(RuntimeTemplateSources.originalForSplit(template, listOf(authoring)))
+        assertEquals(listOf(7, 3, 4, 2), assertNotNull(RuntimeTemplateSources.original("button", root, "ok_templates")).second.toList(),
+            "direct authoring lookup remains available after editing")
+        Files.delete(template.imagePath)
+        png(folder.resolve("button_20x12_7_3.png"), 4, 2)
+        val republished = RuntimeTemplateSources.loadSplit(folder, root.resolve("ok_tasks")).getValue("button")
+        val edited = assertNotNull(RuntimeTemplateSources.originalForSplit(republished, listOf(authoring)))
+        assertEquals(listOf(7, 3, 4, 2), edited.second.toList())
+        png(root.resolve("ok_templates/original.png"), 24, 16)
+        assertNull(RuntimeTemplateSources.originalForSplit(republished, listOf(authoring)),
+            "even the only candidate must match the actual reference image dimensions")
+        png(root.resolve("ok_templates/original.png"), 20, 12)
+        png(republished.imagePath, 4, 3)
+        val resized = RuntimeTemplateSources.loadSplit(folder, root.resolve("ok_tasks")).getValue("button")
+        assertNull(RuntimeTemplateSources.originalForSplit(resized, listOf(authoring)),
+            "even the only candidate must match the actual crop dimensions")
+        Files.delete(root.resolve("ok_templates/original.png"))
+        assertNull(RuntimeTemplateSources.originalForSplit(republished, listOf(authoring)))
+    }
+
+    @Test
+    fun `deleting the matching original never redirects Split lookup to a different surviving name`() {
+        val root = TestTmp.create("runtime-split-deleted-origin").toPath()
+        val main = source(root, x = 2)
+        val custom = source(root.resolve("ok_tasks"), x = 7)
+        val folder = root.resolve("assets/templates")
+        png(folder.resolve("button_20x12_2_3.png"), 4, 2)
+        val feature = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
+        assertEquals(root.resolve("ok_templates/original.png"),
+            assertNotNull(RuntimeTemplateSources.originalForSplit(feature, listOf(main, custom))).first)
+        Files.delete(root.resolve("ok_templates/original.png"))
+        assertNull(RuntimeTemplateSources.originalForSplit(feature, listOf(main, custom)),
+            "the only surviving image has a different box and must not be guessed")
+        Files.delete(main)
+        assertNull(RuntimeTemplateSources.originalForSplit(feature, listOf(main, custom)),
+            "removing the original annotations cannot turn the other image into a match")
+    }
+
+    @Test
+    fun `identical authoring rows for the same image remain one matching candidate`() {
+        val root = TestTmp.create("runtime-split-duplicate-origin").toPath()
+        val authoring = source(root)
+        val data = CocoData(mutableListOf(CocoImage(1, "original.png", 20, 12)),
+            mutableListOf(CocoAnnotation(1, 1, 1, intArrayOf(2, 3, 4, 2), 8),
+                CocoAnnotation(2, 1, 1, intArrayOf(2, 3, 4, 2), 8)),
+            mutableListOf(CocoCategory(1, "button")))
+        Files.writeString(authoring, CocoAnnotationData.serializeCoco(data).toPrettyString())
+        val folder = root.resolve("assets/templates")
+        png(folder.resolve("button_20x12_2_3.png"), 4, 2)
+        val feature = RuntimeTemplateSources.loadSplit(folder, root).getValue("button")
+        assertEquals(root.resolve("ok_templates/original.png"),
+            assertNotNull(RuntimeTemplateSources.originalForSplit(feature, listOf(authoring))).first)
     }
 
     @Test
@@ -147,5 +196,43 @@ class RuntimeTemplateSourcesTest {
         Files.delete(folder.resolve("annotation.json"))
         png(folder.resolve("button_20x12_19_3.png"), 4, 2)
         assertFailsWith<IllegalArgumentException> { RuntimeTemplateSources.loadSplit(folder, root) }
+    }
+
+    @Test
+    fun `invalid Split source reports a diagnostic and shares strict Packed detection rules`() {
+        val root = TestTmp.create("runtime-split-diagnostics").toPath()
+        val authoring = source(root)
+        val customRoot = root.resolve("ok_tasks")
+        val custom = source(customRoot, name = "custom_only")
+        val folder = root.resolve("assets/templates")
+        png(folder.resolve("button_20x12_2_3.png"), 4, 2)
+        png(folder.resolve("main_only_20x12_2_3.png"), 4, 2)
+        val sources = listOf(RuntimeTemplateSources.Source(root, listOf(authoring), folder),
+            RuntimeTemplateSources.Source(customRoot, listOf(custom), null))
+        val errors = mutableListOf<Pair<Path, Throwable>>()
+        val metadata = Files.writeString(folder.resolve(".DS_Store"), "desktop metadata")
+        val fallback = RuntimeTemplateSources.load(sources) { file, error -> errors += file to error }
+        assertEquals(root.resolve("ok_templates/original.png"), fallback.getValue("button").imagePath,
+            "invalid Split retains the source's COCO fallback")
+        assertFalse("main_only" in fallback, "no partial entries escape an invalid Split source")
+        assertTrue("custom_only" in fallback, "another valid source remains available")
+        assertEquals(1, errors.size)
+        assertEquals(folder, errors.single().first)
+        assertTrue(errors.single().second.message.orEmpty().contains(".DS_Store"))
+        assertFailsWith<IllegalArgumentException> { RuntimeTemplateSources.hasSplitTemplates(folder) }
+        assertFalse(RuntimeTemplateSources.hasSplitTemplates(root.resolve("missing")))
+        assertFalse(RuntimeTemplateSources.hasSplitTemplates(Files.createDirectories(root.resolve("empty"))))
+        Files.delete(metadata)
+        assertTrue(RuntimeTemplateSources.hasSplitTemplates(folder))
+        errors.clear()
+        assertTrue("main_only" in RuntimeTemplateSources.load(sources) { file, error -> errors += file to error })
+        assertTrue(errors.isEmpty(), "repairing the source removes its diagnostic")
+        val nested = Files.createDirectories(folder.resolve("nested"))
+        Files.writeString(nested.resolve("README.txt"), "nested directories are not ordinary template files")
+        assertTrue(RuntimeTemplateSources.hasSplitTemplates(folder))
+        val duplicate = folder.resolve("button_20x12_7_3.png")
+        png(duplicate, 4, 2)
+        assertFailsWith<IllegalArgumentException> { RuntimeTemplateSources.loadSplit(folder, root) }
+        assertFailsWith<IllegalArgumentException> { RuntimeTemplateSources.hasSplitTemplates(folder) }
     }
 }

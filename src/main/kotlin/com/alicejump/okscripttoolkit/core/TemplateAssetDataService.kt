@@ -105,7 +105,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             return
         }
 
-        TemplateExportLocks.withTarget(Paths.get(targetFolder)) {
+        TemplateExportLocks.withResources(Paths.get(targetFolder), enumFile?.let(Paths::get)) {
             savePackedToAssets(targetFolder, enumFile, onProgress)
         }
     }

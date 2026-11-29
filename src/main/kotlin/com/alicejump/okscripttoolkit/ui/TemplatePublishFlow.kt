@@ -67,10 +67,28 @@ internal object TemplatePublishFlow {
                     val selected = targets[index]
                     if (format == TemplateExportFormat.SPLIT && !TemplatePublishPolicy.acceptsSplit(root, selected, config)) {
                         val active = TemplatePublishPolicy.splitFolder(root, selected, config)
-                        val warning = if (active == null) message("templateAsset.exportSplitDisabled")
-                            else message("templateAsset.exportSplitInactive", active)
+                        val warning = when {
+                            TemplatePublishPolicy.unknownConfig(selected, config) -> message("templateAsset.exportProbeFailed")
+                            active == null -> message("templateAsset.exportSplitDisabled")
+                            else -> message("templateAsset.exportSplitInactive", active)
+                        }
                         Messages.showWarningDialog(project, warning, publishTitle())
                         continue
+                    }
+                    if (format == TemplateExportFormat.PACKED) {
+                        val warningText = when (val warning = TemplatePublishPolicy.packedWarning(root, selected, config)) {
+                            is TemplatePublishPolicy.PackedWarning.InvalidSplit -> {
+                                Messages.showErrorDialog(project,
+                                    message("templateAsset.exportPackedInvalid", warning.folder, warning.reason), publishTitle())
+                                continue
+                            }
+                            TemplatePublishPolicy.PackedWarning.UnknownConfig -> message("templateAsset.exportPackedUnknown")
+                            is TemplatePublishPolicy.PackedWarning.ActiveSplit -> message("templateAsset.exportPackedShadowed", warning.folder)
+                            null -> null
+                        }
+                        if (warningText != null && Messages.showYesNoDialog(project, warningText, publishTitle(),
+                                message("templateAsset.exportContinue"), message("annotation.cancel"),
+                                Messages.getWarningIcon()) != Messages.YES) return null
                     }
                     targetName = selected
                     break
@@ -88,13 +106,6 @@ internal object TemplatePublishFlow {
                     decided = true
                 }
             }
-        }
-        if (format == TemplateExportFormat.PACKED) {
-            val active = TemplatePublishPolicy.packedShadowFolder(root, targetName, config)
-            if (active != null && Messages.showYesNoDialog(project,
-                    message("templateAsset.exportPackedShadowed", active), publishTitle(),
-                    message("templateAsset.exportContinue"), message("annotation.cancel"),
-                    Messages.getWarningIcon()) != Messages.YES) return null
         }
         if (SaveToAssetsFlow.needsEnumPathPrompt(enumPath.takeIf { it.isNotBlank() }, decided)) {
             val value = inputPath(project, SaveToAssetsFlow.derivedEnumPath(targetName)) ?: return null

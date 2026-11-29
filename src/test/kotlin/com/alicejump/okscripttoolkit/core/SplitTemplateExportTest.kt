@@ -182,6 +182,64 @@ class SplitTemplateExportTest {
     }
 
     @Test
+    fun `different destinations sharing an enum reject both formats and failed owners release all resources`() {
+        for (format in TemplateExportFormat.entries) {
+            val f = fixture()
+            val sharedFolder = Files.createDirectories(f.root.resolve("shared"))
+            val sharedEnum = Files.writeString(sharedFolder.resolve("Features.py"), "old enum")
+            val aliasFolder = f.root.resolve("enum-alias")
+            val aliasedEnum = runCatching {
+                Files.createSymbolicLink(aliasFolder, sharedFolder)
+                aliasFolder.resolve("Features.py")
+            }.getOrElse { sharedFolder.resolve("../shared/Features.py") }
+            val otherTarget = f.root.resolve("other-assets")
+            val separateEnum = f.root.resolve("separate/Other.py")
+            val project = Proxy.newProxyInstance(Project::class.java.classLoader, arrayOf(Project::class.java)) { _, _, _ -> null } as Project
+            val service = TemplateAssetDataService(project).also { it.load(f.root.toString(), "ok_templates") }
+            val entered = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val progress: (Int, Int) -> Unit = { _, _ ->
+                entered.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
+                error("injected export failure")
+            }
+            val running = CompletableFuture.supplyAsync {
+                runCatching {
+                    when (format) {
+                        TemplateExportFormat.SPLIT -> SplitTemplateExport.export(
+                            f.data, f.source, f.assets, enumFile = sharedEnum,
+                            writeEnum = { file, _ -> Files.writeString(file, "uncommitted enum") }, onProgress = progress,
+                        )
+                        TemplateExportFormat.PACKED -> service.saveToAssets(f.assets.toString(), true, sharedEnum.toString(), format, progress)
+                    }
+                }.exceptionOrNull()
+            }
+            try {
+                assertTrue(entered.await(10, TimeUnit.SECONDS), "$format must acquire its resources before reporting progress")
+                assertFailsWith<IllegalStateException> {
+                    SplitTemplateExport.export(f.data, f.source, otherTarget, enumFile = aliasedEnum,
+                        writeEnum = { _, _ -> error("a rejected export must not write") })
+                }
+                assertFailsWith<IllegalStateException> {
+                    service.saveToAssets(otherTarget.toString(), true, aliasedEnum.toString(), TemplateExportFormat.PACKED) { _, _ -> }
+                }
+                assertFalse(Files.exists(otherTarget), "shared-enum conflicts must be rejected before touching the other destination")
+                SplitTemplateExport.export(f.data, f.source, otherTarget, enumFile = separateEnum,
+                    writeEnum = { file, _ -> Files.writeString(file, "independent enum") })
+                assertEquals("independent enum", Files.readString(separateEnum), "rejected groups must not keep the other destination locked")
+                assertEquals("old enum", Files.readString(sharedEnum))
+            } finally {
+                resume.countDown()
+                assertEquals("injected export failure", running.get(10, TimeUnit.SECONDS)?.message)
+            }
+            assertEquals("old enum", Files.readString(sharedEnum))
+            SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = aliasedEnum,
+                writeEnum = { file, _ -> Files.writeString(file, "recovered enum") })
+            assertEquals("recovered enum", Files.readString(sharedEnum), "$format failure must release both target and physical enum path")
+        }
+    }
+
+    @Test
     fun `enum cannot go inside templates or source authoring and overlapping output is refused`() {
         val f = fixture()
         for (file in listOf(f.assets.resolve("templates/LabelEnum.py"), f.source.resolve("LabelEnum.py"))) {

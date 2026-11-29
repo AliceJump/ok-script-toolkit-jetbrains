@@ -12,19 +12,22 @@ import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.WRITE
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import javax.imageio.ImageIO
 
 enum class TemplateExportFormat { PACKED, SPLIT }
 
 /** Both formats share the same destination and optional enum, so only one may publish at a time. */
 internal object TemplateExportLocks {
-    private val active = ConcurrentHashMap.newKeySet<Path>()
+    private val active = mutableSetOf<Path>()
 
-    fun <T> withTarget(target: Path, action: () -> T): T {
-        val key = physicalPath(target)
-        check(active.add(key)) { message("templateAsset.exportBusy", target) }
-        try { return action() } finally { active.remove(key) }
+    fun <T> withResources(target: Path, enumFile: Path? = null, action: () -> T): T {
+        val keys = listOfNotNull(target, enumFile).map(::physicalPath).distinct().sortedBy { it.toString() }
+        synchronized(active) {
+            val busy = keys.firstOrNull { it in active }
+            if (busy != null) error(message("templateAsset.exportBusy", busy))
+            active.addAll(keys)
+        }
+        try { return action() } finally { synchronized(active) { active.removeAll(keys.toSet()) } }
     }
 }
 
@@ -77,7 +80,7 @@ object SplitTemplateExport {
         enumFile: Path? = null,
         writeEnum: ((Path, List<String>) -> Unit)? = null,
         onProgress: (Int, Int) -> Unit = { _, _ -> },
-    ): Unit = TemplateExportLocks.withTarget(targetFolder) {
+    ): Unit = TemplateExportLocks.withResources(targetFolder, enumFile) {
         val source = physicalPath(sourceFolder)
         val output = physicalPath(targetFolder.resolve("templates"))
         require(!output.startsWith(source) && !source.startsWith(output)) {

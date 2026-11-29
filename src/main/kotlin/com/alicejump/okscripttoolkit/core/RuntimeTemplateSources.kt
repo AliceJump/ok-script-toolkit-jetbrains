@@ -3,7 +3,6 @@ package com.alicejump.okscripttoolkit.core
 import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import com.fasterxml.jackson.databind.ObjectMapper
 import java.nio.file.Files
-import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import javax.imageio.ImageIO
 
@@ -33,13 +32,13 @@ object RuntimeTemplateSources {
         )
     }
 
-    fun load(sources: List<Source>): Map<String, FeatureTemplate> {
+    fun load(sources: List<Source>, onError: (Path, Throwable) -> Unit = { _, _ -> }): Map<String, FeatureTemplate> {
         val result = linkedMapOf<String, FeatureTemplate>()
         for (source in sources) {
             val local = linkedMapOf<String, FeatureTemplate>()
             for (file in source.cocoFiles) local.putAll(loadCoco(file, source.root))
             source.splitFolder?.let { folder ->
-                runCatching { loadSplit(folder, source.root) }.getOrNull()?.let(local::putAll)
+                runCatching { loadSplit(folder, source.root) }.onFailure { onError(folder, it) }.getOrNull()?.let(local::putAll)
             }
             for ((name, feature) in local) result.putIfAbsent(name, feature)
         }
@@ -61,19 +60,12 @@ object RuntimeTemplateSources {
         return result
     }
 
-    /** Only usable ordinary crops can shadow a newly published packed feature. */
+    /** Only a completely valid Split source can shadow Packed; invalid sources report their error to the caller. */
     fun hasSplitTemplates(folder: Path?): Boolean {
-        if (folder == null || !Files.isDirectory(folder)) return false
-        return runCatching {
-            Files.list(folder).use { files ->
-                files.anyMatch { file ->
-                    Files.isRegularFile(file, NOFOLLOW_LINKS) && runCatching { readSplitFile(file, folder, pngOnly = true) }.isSuccess
-                }
-            }
-        }.getOrDefault(false)
+        return folder != null && loadSplit(folder, folder).isNotEmpty()
     }
 
-    private fun readSplitFile(file: Path, sourceRoot: Path, pngOnly: Boolean = false): FeatureTemplate {
+    private fun readSplitFile(file: Path, sourceRoot: Path): FeatureTemplate {
         val geometry = requireNotNull(SplitTemplateFormat.parse(file.fileName.toString())) { OkScriptToolkitBundle.message("templateAsset.splitInvalidFile", file) }
         val (width, height) = ImageIO.createImageInputStream(file.toFile()).use { input ->
             requireNotNull(input) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
@@ -81,9 +73,6 @@ object RuntimeTemplateSources {
             require(readers.hasNext()) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
             val reader = readers.next()
             try {
-                require(!pngOnly || reader.formatName.equals("png", ignoreCase = true)) {
-                    OkScriptToolkitBundle.message("templateAsset.splitReadImage", file)
-                }
                 reader.input = input
                 reader.getWidth(0) to reader.getHeight(0)
             } finally { reader.dispose() }
@@ -145,8 +134,6 @@ object RuntimeTemplateSources {
         val candidates = authoringFiles.flatMap { file -> cocoEntries(file, file.parent, useSplitGeometry = true) }
             .filter { it.name == feature.name && Files.isRegularFile(it.imagePath) }
             .distinctBy { it.imagePath.toAbsolutePath().normalize() to it.bbox.toList() }
-        // The sole original may have been edited since the last export; still open its current box.
-        if (candidates.size == 1) return candidates.single().let { it.imagePath to it.bbox }
         val matches = candidates.filter { candidate ->
                 candidate.bbox.contentEquals(intArrayOf(geometry.x, geometry.y, feature.width, feature.height)) &&
                     runCatching {

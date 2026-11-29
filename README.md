@@ -73,6 +73,18 @@
 - **临时截图** — 最多 10 张最近截图的暂存区。粘贴剪贴板图片、截取游戏窗口，或拖入/粘贴图片文件。舞台显示选中的截图或每 0.1s 循环播放全部；框选将归一化 `x,y,tox,toy` 坐标复制到剪贴板，缩略图可拖到素材管理器（或通过右键菜单发送）导入到 `ok_templates`。坐标框之后保留在画布上，带 8 个调整手柄并可拖动 — 每次创建或调整都会重新复制坐标；永远不会写入 COCO，点击框外（或退出模式）清除。
 - **工具箱**（在任务启动器内，也是角色管理器的入口 — 全宽按钮位于工具箱顶部，与 VS Code toolbox 视图中的 `toolboxOpenCharacterManager` 按钮完全一致）：连接或断开游戏窗口（`connect_game.py`，自动启动游戏并通过 `configs/devices.json` 复用连接），以及调试浮层开关，被启动的任务沿用，在运行中的任务上实时切换，并由持久化的 overlay 宿主（`overlay_host.py`）支持 Alt+Right-click 坐标拾取。
 
+### 拆分模板导出
+
+发布 Template 时可以选择“拆分（推荐）”或保留的“合并 COCO（旧格式）”。拆分格式在所选目标的 `templates/` 中为每个特征生成一张 PNG，例如 `assets/templates/confirm_1920x1080_100_200.png`。文件名保留原特征名、原图尺寸和左上角坐标，裁切尺寸由 PNG 提供，与 ok-script 的 `generate_templates` / `read_feature_crops` 对齐，不生成独立 JSON 标注文件。
+
+原图和工作标注仍保留在 `ok_templates/`。原图按钮通过当前源 COCO 查找，同时核对原图实际尺寸、拆分文件中的坐标和裁切大小；即使只剩一个同名候选，也必须匹配。相同原图上的同框重复标注视为一个来源，仍有歧义或不匹配时不会打开猜测的图片。修改源标注框后，应重新导出以更新运行时模板；也可以直接在标注管理中继续编辑原图。若匹配的原图属于其他项目，使用 IDE 图片查看器打开，编辑需打开其所属项目。
+
+模板预览、补全和悬停支持默认的 `assets/templates`、自定义脚本的 `ok_tasks/assets/templates` 及 `config.py` 中的 `template_matching.template_folder`；显式 `None` 或空字符串停用主项目拆分源。与框架相同，拆分目录中的每个普通文件都必须有效，包括隐藏文件；无效来源会显示诊断并停止加载该来源的 Split 模板，不会悄悄忽略错误文件。
+
+发布前会读取运行时配置。探测失败、主项目拆分源停用或指向其他目录时，Split 发布界面会提示并要求重新选择目标，可改选固定的 `ok_tasks/assets`。插件不会改写配置或向任意配置路径写入。发布合并 COCO 时，未知主项目配置会提示无法确认覆盖关系；活动目录已有有效 Split 模板时，会说明同名模板优先。两种提示均可继续或取消；已确认无效的 Split 来源需先修复，不能按“没有 Split”放行。现有拆分文件会保留。
+
+导出会先校验并暂存图片与枚举，提交开始前可以取消。提交失败时尝试恢复旧输出；若回滚也失败，目录可能包含部分新输出，错误中会列出保留的备份位置，需据此恢复。成功时清理过期拆分 PNG，保留其他子目录。未知文件会阻止导出，枚举文件需放在拆分目录和源标注目录之外。原 COCO 合图和标注不会因选择拆分而删除。
+
 ### 编辑器
 <!-- Demo GIF: character manager tab. Show the four tabs and filtering. Width 900.
      Record from the JetBrains sandbox IDE — the parent repo's GIFs are VS Code. -->
@@ -133,13 +145,3 @@ gradlew.bat buildPlugin
 [主仓库](https://github.com/AliceJump/ok-script-toolkit) · [开发指南](https://github.com/AliceJump/ok-script-toolkit/blob/main/DEVELOPMENT.md) · [发布流程](https://github.com/AliceJump/ok-script-toolkit/blob/main/RELEASING.md)
 
 </div>
-
-### 拆分模板导出
-
-发布 Template 时可以选择“拆分（推荐）”或保留的“合并 COCO（旧格式）”。拆分格式在所选目标的 `templates/` 中生成每个特征一张 PNG，例如 `assets/templates/confirm_1920x1080_100_200.png`。文件名保留原特征名、原图尺寸和左上角坐标，裁切尺寸由 PNG 提供，与 ok-script 的 `generate_templates` / `read_feature_crops` 对齐，不生成独立 JSON 标注文件。
-
-原图和工作标注仍保留在 `ok_templates/`；原图按钮继续通过源 COCO 查找，不把裁切图当作原图。原图唯一时打开当前标注，多个源出现同名特征时按原图尺寸和标注框定位，无法唯一确定时提示缺少可编辑来源。若确定的原图属于其他项目，使用 IDE 图片查看器打开；要修改标注请打开其所属项目。模板预览、补全和悬停支持默认的 `assets/templates`、自定义脚本的 `ok_tasks/assets/templates` 及 `config.py` 中的 `template_matching.template_folder`；显式设为 `None` 时停用主项目拆分源。
-
-发布前会读取运行时配置。主项目拆分源被停用或指向其他目录时，发布界面会提示并要求重新选择目标，可改选 `ok_tasks/assets`；插件不会改写配置或向任意配置路径写入。选择合并 COCO 时，如果该来源的实际拆分目录中已有有效模板，会提醒同名拆分模板优先，并让用户选择继续发布或取消；现有拆分文件会保留。
-
-导出前校验名称、坐标和重复特征；失败或取消会保留此前输出，成功时清理过期拆分 PNG，其他子目录保持不变。未知文件会阻止导出。枚举文件放在 `templates/` 之外。原 COCO 合图和标注不会因选择拆分而删除。
