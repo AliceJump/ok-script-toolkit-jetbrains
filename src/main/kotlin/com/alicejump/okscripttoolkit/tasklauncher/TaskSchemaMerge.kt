@@ -6,7 +6,7 @@ package com.alicejump.okscripttoolkit.tasklauncher
  * 背景：全量采集（`probe_task_schemas.py`，要 import 整个项目）慢，
  * 所以先用**上次的缓存**把界面渲染出来，再后台采集覆盖。合并规则就是这中间的一步：
  *
- * - 缓存里有 schema 的任务 → 原样保留（能立刻显示真实名称与参数）
+ * - 缓存里有 schema 的任务 → 保留名称与参数；任务类型以本次 AST 已知的 kind 为准
  * - **新增**的任务（缓存里没有）→ 只能给一个**桩**：`displayName` 取解析结果里的
  *   `displayName`，没有字段、没有分组
  * - 项目里已**删除**的任务 → 从结果里剔除，否则界面上会留下幽灵任务
@@ -49,9 +49,9 @@ internal object TaskSchemaMerge {
         val merged = cached.toMutableMap()
         for (task in tasks) {
             val key = keyOf(task)
-            if (!merged.containsKey(key)) {
-                merged[key] = TaskLauncherService.TaskSchema(displayName = task.displayName)
-            }
+            val schema = merged[key]
+            merged[key] = schema?.copy(kind = task.kind ?: schema.kind)
+                ?: TaskLauncherService.TaskSchema(displayName = task.displayName, kind = task.kind)
         }
         val validKeys = tasks.mapTo(HashSet(tasks.size)) { keyOf(it) }
         return merged.filterKeys { it in validKeys }
