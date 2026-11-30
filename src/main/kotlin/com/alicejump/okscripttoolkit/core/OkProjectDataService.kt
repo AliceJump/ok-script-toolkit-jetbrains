@@ -455,46 +455,92 @@ class OkProjectDataService(private val project: Project) {
 
     companion object {
         private val LOG = Logger.getInstance(OkProjectDataService::class.java)
+        private val MSGSTR_PLURAL_OTHER = Regex("^msgstr\\[[1-9]\\d*]\\s*\"")
+
+        /**
+         * Parses GNU gettext `.po` entries aligned with `ok-script` runtime semantics:
+         * - Skips `#, fuzzy` entries (which `msgfmt` omits from compiled `.mo` catalogs).
+         * - Isolates `msgctxt` and `msgid_plural` sections so multiline continuations never pollute `msgid`.
+         * - Captures `msgstr[0]` for plural entries while ignoring `msgstr[1..N]`.
+         * - Decodes escapes in a single pass via [unquotePo] without corrupting `\\n` sequences.
+         */
         fun parsePo(text: String): List<Pair<String, String>> {
             val entries = mutableListOf<Pair<String, String>>()
             var msgid: String? = null
             var msgstr: String? = null
             var section = ""
+            var fuzzy = false
 
             fun flush() {
                 val id = msgid
                 val value = msgstr
-                if (!id.isNullOrEmpty() && value != null) entries += id to value
+                if (!fuzzy && !id.isNullOrEmpty() && value != null) {
+                    entries += id to value
+                }
                 msgid = null
                 msgstr = null
                 section = ""
+                fuzzy = false
             }
 
             text.lineSequence().forEach { raw ->
                 val line = raw.trim()
-                if (line.isEmpty() || line.startsWith('#')) {
-                    if (msgid != null && msgstr != null) flush()
+                if (line.isEmpty()) {
+                    if (msgid != null) {
+                        flush()
+                    } else {
+                        section = ""
+                        fuzzy = false
+                    }
+                    return@forEach
+                }
+                if (line.startsWith('#')) {
+                    if (msgid != null) flush()
+                    if (line.startsWith("#,")) {
+                        val flags = line.removePrefix("#,").split(',').map { it.trim() }
+                        if ("fuzzy" in flags) fuzzy = true
+                    }
                     return@forEach
                 }
                 when {
+                    line.startsWith("msgctxt ") -> {
+                        if (msgid != null) flush()
+                        section = "msgctxt"
+                    }
                     line.startsWith("msgid ") -> {
-                        if (msgid != null && msgstr != null) flush()
+                        if (msgid != null && section != "msgctxt") flush()
                         msgid = unquotePo(line.removePrefix("msgid "))
-                        msgstr = ""
+                        msgstr = null
                         section = "msgid"
+                    }
+                    line.startsWith("msgid_plural ") -> {
+                        section = "msgid_plural"
                     }
                     line.startsWith("msgstr ") -> {
                         msgstr = unquotePo(line.removePrefix("msgstr "))
                         section = "msgstr"
                     }
+                    line.startsWith("msgstr[0]") -> {
+                        val rest = line.removePrefix("msgstr[0]").trimStart()
+                        if (rest.startsWith('"')) {
+                            msgstr = unquotePo(rest)
+                            section = "msgstr[0]"
+                        }
+                    }
+                    MSGSTR_PLURAL_OTHER.containsMatchIn(line) -> {
+                        section = "msgstr_other"
+                    }
                     line.startsWith('"') -> {
                         val value = unquotePo(line)
-                        if (section == "msgstr") msgstr = msgstr.orEmpty() + value
-                        else if (section == "msgid") msgid = msgid.orEmpty() + value
+                        if (section == "msgstr" || section == "msgstr[0]") {
+                            msgstr = msgstr.orEmpty() + value
+                        } else if (section == "msgid") {
+                            msgid = msgid.orEmpty() + value
+                        }
                     }
                 }
             }
-            if (msgid != null && msgstr != null) flush()
+            if (msgid != null) flush()
             return entries
         }
 
@@ -530,15 +576,67 @@ class OkProjectDataService(private val project: Project) {
             return if (noSpaces.isNotEmpty() && noSpaces != value) listOf(value, noSpaces) else listOf(value)
         }
 
-        private fun unquotePo(value: String): String {
+        internal fun unquotePo(value: String): String {
             val text = value.trim()
-            if (text.length < 2 || text.first() != '"' || text.last() != '"') return ""
-            return text.substring(1, text.length - 1)
-                .replace("\\n", "\n")
-                .replace("\\t", "\t")
-                .replace("\\r", "\r")
-                .replace("\\\"", "\"")
-                .replace("\\\\", "\\")
+            if (text.length < 2 || text.first() != '"') return ""
+            val out = StringBuilder()
+            var i = 0
+            while (i < text.length) {
+                while (i < text.length && text[i].isWhitespace()) i++
+                if (i >= text.length) break
+                if (text[i] != '"') break
+                i++
+                var closed = false
+                while (i < text.length) {
+                    val ch = text[i]
+                    if (ch == '"') {
+                        i++
+                        closed = true
+                        break
+                    }
+                    if (ch == '\\' && i + 1 < text.length) {
+                        i++
+                        when (val esc = text[i]) {
+                            'n' -> { out.append('\n'); i++ }
+                            't' -> { out.append('\t'); i++ }
+                            'r' -> { out.append('\r'); i++ }
+                            '"' -> { out.append('"'); i++ }
+                            '\\' -> { out.append('\\'); i++ }
+                            'a' -> { out.append('\u0007'); i++ }
+                            'b' -> { out.append('\b'); i++ }
+                            'f' -> { out.append('\u000C'); i++ }
+                            'v' -> { out.append('\u000B'); i++ }
+                            in '0'..'7' -> {
+                                var end = i + 1
+                                while (end < minOf(i + 3, text.length) && text[end] in '0'..'7') end++
+                                out.append(text.substring(i, end).toInt(8).toChar())
+                                i = end
+                            }
+                            'x' -> {
+                                if (i + 2 < text.length &&
+                                    text[i + 1].isHexDigit() &&
+                                    text[i + 2].isHexDigit()
+                                ) {
+                                    out.append(text.substring(i + 1, i + 3).toInt(16).toChar())
+                                    i += 3
+                                } else {
+                                    out.append(esc)
+                                    i++
+                                }
+                            }
+                            else -> { out.append(esc); i++ }
+                        }
+                    } else {
+                        out.append(ch)
+                        i++
+                    }
+                }
+                if (!closed) return ""
+            }
+            return out.toString()
         }
+
+        private fun Char.isHexDigit(): Boolean =
+            this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'
     }
 }

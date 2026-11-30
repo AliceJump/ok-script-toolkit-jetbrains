@@ -126,6 +126,26 @@ class PositionPublishTargetsTest {
     }
 
     @Test
+    fun `path containment rejects non-directory ancestor and directory collision`(@TempDir root: Path) {
+        val regularFile = Files.writeString(root.resolve("not_a_dir"), "text")
+        assertNull(pathInsideRoot(root, regularFile.resolve("positions.json")))
+        assertNull(pathInsideRoot(root, root))
+
+        val existingDir = Files.createDirectories(root.resolve("existing_dir"))
+        val positions = PositionResource.PublishResult(
+            listOf(PositionResource.RuntimePosition("button", listOf(0.1, 0.2))), emptyList(),
+        )
+        val collision = ConfigurablePositionPublisher.publish(
+            PositionPublisherService.Format.JSON,
+            "existing_dir",
+            false,
+            { positions },
+            { root },
+        )
+        assertEquals(listOf("outside"), collision.errors)
+    }
+
+    @Test
     fun `path containment rejects output leaf symlink escaping project`(@TempDir root: Path) {
         val scene = Files.createDirectories(root.resolve("src/scene"))
         val outside = Files.createTempDirectory("position-publish-outside")

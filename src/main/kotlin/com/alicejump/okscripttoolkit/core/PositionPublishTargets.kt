@@ -147,7 +147,10 @@ fun positionPublishTargetInputError(value: String?): String? {
 internal fun jsonTargetRequiresOverwriteConfirmation(relativeTarget: String, exists: Boolean): Boolean =
     exists && normalizeRelPath(relativeTarget) != PositionPublishDefaults.JSON_PATH
 
-/** Resolve a concrete output path only when its nearest existing path remains inside the real project root. */
+/**
+ * Resolve a concrete output path only when its nearest existing ancestor is a directory (when non-leaf)
+ * and the reconstructed real target path stays strictly inside the real project root.
+ */
 internal fun pathInsideRoot(root: Path, target: Path): Path? {
     val normalizedRoot = root.toAbsolutePath().normalize()
     val normalizedTarget = target.toAbsolutePath().normalize()
@@ -159,7 +162,9 @@ internal fun pathInsideRoot(root: Path, target: Path): Path? {
         existing = existing.parent ?: return null
     }
     val realExisting = runCatching { existing.toRealPath() }.getOrNull() ?: return null
-    if (!realExisting.startsWith(realRoot)) return null
+    if (existing != normalizedTarget && !Files.isDirectory(realExisting)) return null
+    val realTarget = realExisting.resolve(existing.relativize(normalizedTarget)).normalize()
+    if (realTarget == realRoot || !realTarget.startsWith(realRoot)) return null
     return normalizedTarget
 }
 
@@ -235,6 +240,9 @@ object ConfigurablePositionPublisher {
             PositionPublisherService.Format.JSON -> {
                 val target = targetInsideRoot(root, relativeTarget)
                     ?: return PositionPublisherService.Result(errors = listOf("outside"))
+                if (Files.exists(target) && !Files.isRegularFile(target)) {
+                    return PositionPublisherService.Result(errors = listOf("outside"))
+                }
                 if (jsonTargetRequiresOverwriteConfirmation(relativeTarget, Files.isRegularFile(target)) && !mayOverwrite(target)) {
                     return PositionPublisherService.Result(conflicts = listOf(target))
                 }
@@ -252,6 +260,9 @@ object ConfigurablePositionPublisher {
             PositionPublisherService.Format.PYTHON -> {
                 val directory = targetInsideRoot(root, relativeTarget)
                     ?: return PositionPublisherService.Result(errors = listOf("outside"))
+                if (Files.exists(directory) && !Files.isDirectory(directory)) {
+                    return PositionPublisherService.Result(errors = listOf("outside"))
+                }
                 val screen = pathInsideRoot(root, directory.resolve("ScreenRatio.py"))
                     ?: return PositionPublisherService.Result(errors = listOf("outside"))
                 val map = pathInsideRoot(root, directory.resolve("PositionMap.py"))

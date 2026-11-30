@@ -7,8 +7,8 @@ import java.text.MessageFormat
 private const val BUNDLE = "messages.OkScriptToolkitBundle"
 
 /**
- * Plugin message bundle resolved with the IDE/default locale. Chinese locales keep the historical
- * zh_TW -> zh_CN -> English fallback through [LocaleBundles].
+ * Plugin message bundle resolved with the active IDE language-pack locale (falling back to JVM default).
+ * Chinese locales keep the historical zh_TW -> zh_CN -> English fallback through [LocaleBundles].
  */
 object OkScriptToolkitBundle {
     @JvmStatic
@@ -17,7 +17,7 @@ object OkScriptToolkitBundle {
         @PropertyKey(resourceBundle = BUNDLE) key: String,
         vararg params: Any,
     ): String {
-        val value = LocaleBundles.bundle(BUNDLE).getString(key)
+        val value = LocaleBundles.bundle(BUNDLE, LocaleBundles.ideLocale()).getString(key)
         return if (params.isEmpty()) value else MessageFormat.format(value, *params)
     }
 }

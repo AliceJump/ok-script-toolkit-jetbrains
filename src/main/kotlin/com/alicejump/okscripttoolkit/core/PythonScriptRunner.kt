@@ -1,5 +1,6 @@
 package com.alicejump.okscripttoolkit.core
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import java.io.File
@@ -256,6 +257,8 @@ object PythonScriptLocator {
  */
 object PythonScriptUtils {
 
+    private val JSON = ObjectMapper()
+
     /**
      * 解析 JSON 输出：从 stdout 中提取最后一个 JSON 行（前面的输出可能是日志）。
      */
@@ -271,20 +274,30 @@ object PythonScriptUtils {
     }
 
     /**
-     * 解析额外参数：优先接受 JSON 字符串数组，否则按 shell 风格引号拆分。
+     * 解析额外参数：优先使用标准 JSON 解析器解析字符串/标量数组，否则按 shell 风格引号拆分。
      */
     fun parseExtraArgs(value: String?): List<String> {
         val text = value?.trim() ?: return emptyList()
         if (text.isEmpty()) return emptyList()
 
-        // 尝试 JSON 解析
-        try {
-            if (text.startsWith("[") && text.endsWith("]")) {
-                val content = text.substring(1, text.length - 1)
-                if (content.isEmpty()) return emptyList()
-                return content.split(",").map { it.trim().removeSurrounding("\"") }
+        if (text.startsWith("[") && text.endsWith("]")) {
+            val parsed = runCatching { JSON.readTree(text) }.getOrNull()
+            if (parsed != null && parsed.isArray) {
+                val elements = mutableListOf<String>()
+                var scalarOnly = true
+                for (item in parsed) {
+                    when {
+                        item.isTextual -> elements += item.asText()
+                        item.isNumber || item.isBoolean -> elements += item.asText()
+                        else -> {
+                            scalarOnly = false
+                            break
+                        }
+                    }
+                }
+                if (scalarOnly) return elements
             }
-        } catch (_: Exception) { }
+        }
 
         // 引号拆分逻辑
         val args = mutableListOf<String>()

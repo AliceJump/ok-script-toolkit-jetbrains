@@ -9,9 +9,14 @@ import kotlin.test.assertTrue
 class PythonScriptUtilsTest {
 
     @Test
-    fun `parseExtraArgs accepts JSON array`() {
+    fun `parseExtraArgs accepts JSON array including commas quotes and scalars`() {
         assertEquals(listOf("a", "b", "c"), PythonScriptUtils.parseExtraArgs("""["a","b","c"]"""))
         assertEquals(emptyList(), PythonScriptUtils.parseExtraArgs("[]"))
+        assertEquals(emptyList(), PythonScriptUtils.parseExtraArgs("[   ]"))
+        assertEquals(
+            listOf("--roi", "0,0,1920,1080", "--title", "Game \"Beta\"", "8080", "true"),
+            PythonScriptUtils.parseExtraArgs("""["--roi", "0,0,1920,1080", "--title", "Game \"Beta\"", 8080, true]"""),
+        )
     }
 
     @Test

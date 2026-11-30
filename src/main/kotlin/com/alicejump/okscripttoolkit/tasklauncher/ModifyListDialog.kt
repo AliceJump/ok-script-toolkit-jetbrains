@@ -59,6 +59,15 @@ class ModifyListDialog(
             dialog.init()
             return if (dialog.showAndGet()) dialog.working.toList() else null
         }
+
+        /** 同时匹配选项原始值与本地化标签文本（如 `options_available_labels` 中文名）。 */
+        internal fun matchesOptionFilter(value: Any?, label: String?, keyword: String): Boolean {
+            val normalized = keyword.trim().lowercase()
+            if (normalized.isEmpty()) return true
+            val rawText = value?.toString().orEmpty().lowercase()
+            val labelText = label.orEmpty().lowercase()
+            return rawText.contains(normalized) || labelText.contains(normalized)
+        }
     }
 
     private val working: MutableList<Any?> = available
@@ -183,10 +192,9 @@ class ModifyListDialog(
     }
 
     private fun filterOptions() {
-        val keyword = searchField?.text?.trim()?.lowercase() ?: return
+        val keyword = searchField?.text ?: return
         optionButtons.forEach { (value, button) ->
-            val haystack = value?.toString().orEmpty().lowercase()
-            button.isVisible = keyword.isEmpty() || haystack.contains(keyword)
+            button.isVisible = matchesOptionFilter(value, button.text, keyword)
         }
         optionsFlow?.revalidate()
         optionsFlow?.repaint()

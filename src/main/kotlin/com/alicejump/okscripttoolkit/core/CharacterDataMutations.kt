@@ -6,7 +6,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.intellij.openapi.diagnostic.Logger
 import java.io.File
-import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -27,7 +27,7 @@ object CharacterDataMutations {
     class MutationException(message: String) : Exception(message)
 
     /**
-     * 原子写 JSON：.bak 备份 -> tmp 写入 -> 回读校验 -> 原子替换。
+     * 原子写 JSON：.bak 备份 -> tmp 写入 -> 回读校验 -> 原子替换（不支持 ATOMIC_MOVE 的文件系统优雅降级）。
      *
      * 备份放系统临时目录（[AtomicWritePaths]），**不再**写进用户的 `ok_templates/` 源码树。
      * `.tmp` 仍留在目标同目录 —— 跨文件系统的 `ATOMIC_MOVE` 会退化成复制，原子性就没了。
@@ -38,15 +38,24 @@ object CharacterDataMutations {
             Files.copy(target.toPath(), backup.toPath(), StandardCopyOption.REPLACE_EXISTING)
         }
         val tmp = AtomicWritePaths.tempBeside(target)
-        JSON.writerWithDefaultPrettyPrinter().writeValue(tmp, root)
-        // 回读校验
-        JSON.readTree(tmp)
-        Files.move(
-            tmp.toPath(),
-            target.toPath(),
-            StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE,
-        )
-        LOG.info("Atomically wrote ${target.absolutePath}")
+        try {
+            JSON.writerWithDefaultPrettyPrinter().writeValue(tmp, root)
+            // 回读校验
+            JSON.readTree(tmp)
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            LOG.info("Atomically wrote ${target.absolutePath}")
+        } finally {
+            Files.deleteIfExists(tmp.toPath())
+        }
     }
 
     /**

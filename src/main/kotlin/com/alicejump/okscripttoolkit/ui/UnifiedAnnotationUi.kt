@@ -1342,7 +1342,7 @@ class UnifiedAnnotationPanel(
                 val y2 = selectedShapes.maxOf { it.y + if (kind == AnnotationKind.POINT) 0 else it.h }
                 val rect = NormalizedAnnotationRect(x1.toDouble()/source.width, y1.toDouble()/source.height,
                     (x2-x1).toDouble()/source.width, (y2-y1).toDouble()/source.height)
-                CoordinateTuple.format(rect, coordinatePreference(), separator = ", ")
+                CoordinateTuple.format(rect, coordinatePreference(), separator = coordinateSeparator())
             }
             CopyPasteManager.getInstance().setContents(StringSelection(text))
             statusLabel.text = text
@@ -1396,6 +1396,7 @@ class UnifiedAnnotationPanel(
         }
 
         private fun coordinatePreference(): CoordinateTupleFormat = if (preferXywh.isSelected) CoordinateTupleFormat.XYWH else CoordinateTupleFormat.XYXY
+        private fun coordinateSeparator(): String = runCatching { com.alicejump.okscripttoolkit.settings.GlobalPrefs.getInstance().copyCoordsSeparator() }.getOrDefault(", ")
 
         private fun finishCoord(screen: Point) {
             val source = image ?: return
@@ -1413,7 +1414,7 @@ class UnifiedAnnotationPanel(
             val source = image ?: return
             val r = coordRect ?: return
             val rect = NormalizedAnnotationRect(r.x.toDouble()/source.width, r.y.toDouble()/source.height, r.width.toDouble()/source.width, r.height.toDouble()/source.height)
-            val text = CoordinateTuple.format(rect, coordinatePreference(), separator = ", ")
+            val text = CoordinateTuple.format(rect, coordinatePreference(), separator = coordinateSeparator())
             CopyPasteManager.getInstance().setContents(StringSelection(text)); statusLabel.text = text; repaint()
         }
 

@@ -4,6 +4,7 @@ import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
 import com.fasterxml.jackson.databind.ObjectMapper
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
@@ -169,7 +170,7 @@ object EffectDataMutations {
     }
 
     /**
-     * 原子写文本：.bak 备份 -> tmp -> rename。
+     * 原子写文本：.bak 备份 -> tmp -> rename（不支持 ATOMIC_MOVE 的文件系统优雅降级）。
      *
      * 备份位置与 `.tmp` 位置的取舍见 [AtomicWritePaths] —— 简言之：备份去系统临时目录
      * （别污染用户源码树），`.tmp` 留在目标旁边（保住 `ATOMIC_MOVE` 的原子性）。
@@ -180,12 +181,15 @@ object EffectDataMutations {
             Files.copy(target.toPath(), backup.toPath(), StandardCopyOption.REPLACE_EXISTING)
         }
         val tmp = AtomicWritePaths.tempBeside(target)
-        tmp.writeText(content, StandardCharsets.UTF_8)
         try {
-            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        } catch (e: Exception) {
-            tmp.delete()
-            throw e
+            tmp.writeText(content, StandardCharsets.UTF_8)
+            try {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            Files.deleteIfExists(tmp.toPath())
         }
     }
 }

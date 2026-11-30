@@ -14,7 +14,7 @@ object AnnotationUiBundle {
         @PropertyKey(resourceBundle = ANNOTATION_UI_BUNDLE) key: String,
         vararg params: Any,
     ): String {
-        val value = LocaleBundles.bundle(ANNOTATION_UI_BUNDLE).getString(key)
+        val value = LocaleBundles.bundle(ANNOTATION_UI_BUNDLE, LocaleBundles.ideLocale()).getString(key)
         return if (params.isEmpty()) value else MessageFormat.format(value, *params)
     }
 }

@@ -6,7 +6,6 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
-import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Locale
 
@@ -271,60 +270,14 @@ class PositionPublisherService(private val project: Project) {
         return PositionResource.publish(items, imageMap.values.toList())
     }
 
-    private fun sceneDirectory(root: Path): Path? {
-        val normalizedRoot = root.toAbsolutePath().normalize()
-        val realRoot = runCatching { normalizedRoot.toRealPath() }.getOrNull() ?: return null
-        val scene = normalizedRoot.resolve("src").resolve("scene")
-        val existing = generateSequence(scene) { it.parent }.firstOrNull { Files.exists(it) } ?: return null
-        val realExisting = runCatching { existing.toRealPath() }.getOrNull() ?: return null
-        if (!realExisting.startsWith(realRoot)) return null
-        return scene
-    }
-
     fun publish(format: Format, overwriteHandwritten: Boolean = false): Result =
         publish(format, Selection(rect = true, point = true), overwriteHandwritten)
 
     fun publish(format: Format, selection: Selection, overwriteHandwritten: Boolean = false): Result {
-        val published = collect(selection)
-        if (published.errors.isNotEmpty()) return Result(errors = published.errors)
-        if (published.positions.isEmpty()) return Result(errors = listOf("empty"))
-        val root = project.service<OkProjectDataService>().rootPath() ?: return Result(errors = listOf("root"))
-        val scene = sceneDirectory(root) ?: return Result(errors = listOf("outside"))
-        return when (format) {
-            Format.JSON -> {
-                val target = scene.resolve("positions.json")
-                if (!writeAnnotationText(target, PositionResource.serializeJson(published))) Result(errors = listOf("write"))
-                else Result(written = listOf(target))
-            }
-            Format.PYTHON -> {
-                val screen = scene.resolve("ScreenRatio.py")
-                val map = scene.resolve("PositionMap.py")
-                val conflicts = listOf(screen, map).filter {
-                    Files.isRegularFile(it) && !runCatching {
-                        Files.readString(it).startsWith(PositionResource.GENERATED_MARKER)
-                    }.getOrDefault(false)
-                }
-                if (conflicts.isNotEmpty() && !overwriteHandwritten) return Result(conflicts = conflicts)
-
-                val screenSource = PositionResource.serializeScreenRatioPython()
-                val mapSource = PositionResource.serializePositionMapPython(published)
-                val screenExisted = Files.isRegularFile(screen)
-                val previousScreen = if (screenExisted) {
-                    runCatching { Files.readAllBytes(screen) }.getOrElse {
-                        return Result(errors = listOf("backup:ScreenRatio.py"))
-                    }
-                } else null
-                if (!writeAnnotationText(screen, screenSource)) return Result(errors = listOf("write:ScreenRatio.py"))
-                if (!writeAnnotationText(map, mapSource)) {
-                    val restored = if (previousScreen == null) {
-                        runCatching { Files.deleteIfExists(screen); true }.getOrDefault(false)
-                    } else {
-                        runCatching { Files.write(screen, previousScreen); true }.getOrDefault(false)
-                    }
-                    return Result(errors = listOf(if (restored) "write:PositionMap.py" else "write:PositionMap.py:rollback"))
-                }
-                Result(written = listOf(screen, map))
-            }
+        val relativeTarget = when (format) {
+            Format.JSON -> PositionPublishTargets.resolve(project, PositionPublishTargets.Kind.JSON).value
+            Format.PYTHON -> PositionPublishTargets.resolve(project, PositionPublishTargets.Kind.PYTHON).value
         }
+        return ConfigurablePositionPublisher.publish(project, format, selection, relativeTarget, overwriteHandwritten)
     }
 }
