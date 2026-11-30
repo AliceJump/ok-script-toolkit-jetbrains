@@ -59,12 +59,33 @@ class TaskSchemaMergeTest {
     fun `cached schemas are kept for tasks that still exist`() {
         val key = "src.tasks.trigger.AutoCombatTask::AutoCombatTask"
         val merged = TaskSchemaMerge.merge(
-            cached = mapOf(key to schema("自动战斗")),
+            cached = mapOf(key to schema("自动战斗").copy(kind = "trigger")),
             tasks = listOf(task("src.tasks.trigger.AutoCombatTask", "AutoCombatTask")),
             parseOk = true,
         )
 
         assertEquals("自动战斗", merged[key]?.displayName, "缓存里的真实显示名不能被覆盖")
+        assertEquals("trigger", merged[key]?.kind, "AST 未声明类型时保留已知缓存类型")
+    }
+
+    @Test
+    fun `current AST kind replaces the cached kind without losing parameter metadata`() {
+        val key = "app.tasks::Watch"
+        for ((cachedKind, currentKind) in listOf("trigger" to "onetime", "onetime" to "trigger")) {
+            val cached = TaskSchema(displayName = "Watch", kind = cachedKind,
+                fields = listOf(TaskLauncherService.TaskParamField(key = "interval", value = 5)))
+            val current = TaskInfo("app.tasks", "Watch", kind = currentKind)
+            val merged = TaskSchemaMerge.merge(mapOf(key to cached), listOf(current), parseOk = true)
+            assertEquals(cached.copy(kind = currentKind), merged[key])
+        }
+    }
+
+    @Test
+    fun `new trigger stubs preserve the AST kind`() {
+        val current = TaskInfo("app.tasks", "Watch", kind = "trigger")
+        val merged = TaskSchemaMerge.merge(emptyMap(), listOf(current), parseOk = true)
+        assertEquals("trigger", merged[TaskSchemaMerge.keyOf(current)]?.kind)
+        assertTrue(merged[TaskSchemaMerge.keyOf(current)]?.fields.isNullOrEmpty())
     }
 
     /**
