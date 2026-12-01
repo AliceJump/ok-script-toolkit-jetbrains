@@ -110,11 +110,20 @@ internal fun templateSourceHash(bytes: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
 /** Native Packed records keep source IDs, so several records may refer to the same page. */
-internal fun readNativePackedData(output: Path, files: List<String>): CocoData {
+internal fun readNativePackedData(output: Path, files: List<String>, expected: CocoData): CocoData {
     val text = Files.readString(output.resolve("coco_annotations.json"))
     val parsed = runCatching { parseCocoText(text, allowSharedImageFiles = true) }.getOrNull()
     require(parsed != null && parsed.errors.isEmpty()) { OkScriptToolkitBundle.message("templateAsset.nativeOutputInvalid") }
     val data = parsed.data
+    val expectedImages = expected.annotations.map { it.imageId }.toSet()
+    val expectedCategories = expected.annotations.map { it.categoryId }.toSet()
+    require(data.images.map { it.id }.toSet() == expectedImages &&
+        data.annotations.associate { it.id to (it.imageId to it.categoryId) } ==
+            expected.annotations.associate { it.id to (it.imageId to it.categoryId) } &&
+        data.categories.filter { it.id in expectedCategories }.associate { it.id to it.name } ==
+            expected.categories.filter { it.id in expectedCategories }.associate { it.id to it.name }) {
+        OkScriptToolkitBundle.message("templateAsset.nativeOutputInvalid")
+    }
     val referencedFiles = data.images.map { it.fileName }.toSet()
     require(referencedFiles == files.filter { it != "coco_annotations.json" }.toSet()) {
         OkScriptToolkitBundle.message("templateAsset.nativeOutputInvalid")
@@ -149,9 +158,13 @@ internal fun frameworkExportData(data: CocoData, sourceText: String?): ObjectNod
             val old = oldRows[id] as? ObjectNode
             val oldNormalized = normalizedRows[id]
             val merged = old?.deepCopy() ?: json.createObjectNode()
+            val referenceChanged = name == "annotations" && old != null &&
+                (old.path("category_id") != row.path("category_id") || old.path("image_id") != row.path("image_id"))
             for (key in row.fieldNames()) {
                 val value = row.get(key)
-                if (old == null || oldNormalized?.get(key) != value) merged.set<JsonNode>(key, value)
+                if (old == null || oldNormalized?.get(key) != value || (referenceChanged && key == "bbox")) {
+                    merged.set<JsonNode>(key, value)
+                }
             }
             rows.add(merged)
         }

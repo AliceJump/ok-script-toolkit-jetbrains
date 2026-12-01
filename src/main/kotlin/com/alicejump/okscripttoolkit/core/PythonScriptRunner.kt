@@ -87,13 +87,9 @@ class PythonScriptRunner(private val project: Project) {
         }.apply { isDaemon = true; start() }
 
         val completed = try {
-            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-            var exited = false
-            while (System.nanoTime() < deadline) {
-                checkCancelled()
-                if (process.waitFor(100, TimeUnit.MILLISECONDS)) { exited = true; break }
+            waitForScriptProcess(timeoutMs, checkCancelled) { remaining ->
+                process.waitFor(remaining, TimeUnit.NANOSECONDS)
             }
-            exited
         } catch (cancelled: Throwable) {
             process.destroyForcibly()
             process.waitFor(5, TimeUnit.SECONDS)
@@ -141,6 +137,22 @@ class PythonScriptRunner(private val project: Project) {
             "$pythonScriptDir/run_executor.py",
             "--config-module", configModule,
         )
+    }
+}
+
+/** Cancellation polling must not extend a caller's process deadline. */
+internal fun waitForScriptProcess(
+    timeoutMs: Long,
+    checkCancelled: () -> Unit,
+    nanoTime: () -> Long = System::nanoTime,
+    waitFor: (Long) -> Boolean,
+): Boolean {
+    val deadline = nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    while (true) {
+        checkCancelled()
+        val remaining = deadline - nanoTime()
+        if (remaining <= 0) return false
+        if (waitFor(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(100)))) return true
     }
 }
 

@@ -139,14 +139,27 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
 
         val snapshot = annotationSnapshot()
         val nativeData = frameworkExportData(snapshot.data, snapshot.revision)
+        val sourceDirectory = checkNotNull(templateFolder)
+        val physicalSource = resolveTemplatePhysicalPath(sourceDirectory)
         val cocoTarget = targetDir.resolve("coco_annotations.json")
+        val sourceFiles = snapshot.data.images.map { sourceDirectory.resolve(it.fileName) } +
+            listOf(sourceDirectory.resolve("coco_annotations.json"))
+        fun requireSourceFilesPreserved() {
+            val physicalCoco = resolveTemplatePhysicalPath(cocoTarget)
+            require(sourceFiles.none { file ->
+                val source = resolveTemplatePhysicalPath(file)
+                source.startsWith(physicalImages) || source == physicalCoco || source == enumTarget
+            }) { OkScriptToolkitBundle.message("templateAsset.splitSourceOverlap") }
+        }
+        requireSourceFilesPreserved()
         val previousCoco = if (Files.isRegularFile(cocoTarget)) Files.readString(cocoTarget) else null
 
         // 图片与 COCO 写进目标目录内；枚举稍后在其目标目录所在卷单独暂存。
         Files.createDirectories(targetDir)
         val stagingRoot = Files.createTempDirectory(targetDir, ".ok-toolkit-export-")
-        val nativeOutput = stagingRoot.resolve("native")
-        val stagedImagesDir = nativeOutput.resolve("images")
+        val stagedNative = stagingRoot.resolve("native")
+        val stagedImagesDir = stagedNative.resolve("images")
+        var nativeWorkspace: Path? = null
         var enumStagingRoot: Path? = null
         var enumWorkspace: Path? = null
         var protectedEnum: TemplateFileMove? = null
@@ -154,7 +167,17 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         try {
         val total = snapshot.data.annotations.size
         onProgress(0, total)
-        val sourceDirectory = checkNotNull(templateFolder)
+        // A target may be a harmless child of the authoring folder. Native code
+        // still requires a separate root; retain target-volume staging for commit.
+        val nativeOutput = if (stagedNative.startsWith(physicalSource) || physicalSource.startsWith(stagedNative)) {
+            nativeWorkspace = Files.createTempDirectory(".ok-toolkit-native-")
+            val temporary = resolveTemplatePhysicalPath(nativeWorkspace!!)
+            if (temporary.startsWith(physicalSource) || physicalSource.startsWith(temporary)) {
+                Files.delete(nativeWorkspace)
+                nativeWorkspace = Files.createTempDirectory(checkNotNull(physicalSource.parent), ".ok-toolkit-native-")
+            }
+            nativeWorkspace!!.resolve("output")
+        } else stagedNative
         val referencedIds = snapshot.data.annotations.map { it.imageId }.toSet()
         val sourceHashes = snapshot.data.images.filter { it.id in referencedIds }.associate { image ->
             val source = sourceDirectory.resolve(image.fileName).normalize()
@@ -166,8 +189,15 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         val request = TemplateRenderRequest(TemplateExportFormat.PACKED, sourceDirectory,
             nativeOutput, nativeData, previousCoco, sourceHashes)
         val nativeFiles = validateTemplateRenderOutput(request, templateRenderer.render(request))
-        val stagedCoco = nativeOutput.resolve("coco_annotations.json")
-        val croppedCoco = readNativePackedData(nativeOutput, nativeFiles)
+        val croppedCoco = readNativePackedData(nativeOutput, nativeFiles, snapshot.data)
+        if (nativeOutput != stagedNative) {
+            for (name in nativeFiles) {
+                val staged = stagedNative.resolve(name)
+                Files.createDirectories(staged.parent)
+                Files.copy(nativeOutput.resolve(name), staged)
+            }
+        }
+        val stagedCoco = stagedNative.resolve("coco_annotations.json")
         Files.createDirectories(stagedImagesDir)
         val completed = total
         onProgress(completed, total)
@@ -225,6 +255,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         }
         if (requestedEnum != null && resolveTemplatePhysicalPath(requestedEnum) != enumTarget) throw TemplateEnumRevisionChangedException(requestedEnum)
         requireMovableImages()
+        requireSourceFilesPreserved()
         if (enumTarget != null && originalEnumRevision != null) {
             requireTemplateFileMetadata(enumTarget, originalEnumRevision) { TemplateEnumRevisionChangedException(enumTarget) }
         }
@@ -290,6 +321,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         catch (error: Exception) { preserveStaging = true; throw error }
         } finally {
             protectedEnum?.let(::discardPreparedTemplateFile)
+            nativeWorkspace?.toFile()?.deleteRecursively()
             // 回滚不完整时保留备份以便人工恢复；清理失败不改变已完成的提交结果。
             if (!preserveStaging) {
                 stagingRoot.toFile().deleteRecursively()

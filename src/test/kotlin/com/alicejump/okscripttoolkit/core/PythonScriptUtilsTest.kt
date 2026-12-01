@@ -1,12 +1,58 @@
 package com.alicejump.okscripttoolkit.core
 
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class PythonScriptUtilsTest {
+
+    @Test
+    fun `process polling does not accept completion after a timeout shorter than the polling interval`() {
+        var now = 0L
+        val exitTime = TimeUnit.MILLISECONDS.toNanos(50)
+        val waits = mutableListOf<Long>()
+        val completed = waitForScriptProcess(10, {}, { now }) { remaining ->
+            waits += remaining
+            val finished = exitTime <= now + remaining
+            now = if (finished) exitTime else now + remaining
+            finished
+        }
+        assertFalse(completed)
+        assertEquals(listOf(TimeUnit.MILLISECONDS.toNanos(10)), waits)
+    }
+
+    @Test
+    fun `process completion before deadline succeeds and cancellation time counts toward the deadline`() {
+        var now = 0L
+        assertTrue(waitForScriptProcess(10, {}, { now }) { remaining ->
+            now += TimeUnit.MILLISECONDS.toNanos(5)
+            remaining >= TimeUnit.MILLISECONDS.toNanos(5)
+        })
+        now = 0L
+        assertFalse(waitForScriptProcess(10, { now += TimeUnit.MILLISECONDS.toNanos(20) }, { now }) {
+            error("do not wait again after cancellation checking consumed the remaining time")
+        })
+    }
+
+    @Test
+    fun `process cancellation is checked between bounded polling waits`() {
+        var now = 0L
+        var checks = 0
+        var waits = 0
+        assertFailsWith<IllegalStateException> {
+            waitForScriptProcess(250, { if (++checks == 2) error("cancelled") }, { now }) { remaining ->
+                waits++
+                now += remaining
+                false
+            }
+        }
+        assertEquals(1, waits)
+        assertEquals(TimeUnit.MILLISECONDS.toNanos(100), now)
+    }
 
     @Test
     fun `parseExtraArgs accepts JSON array including commas quotes and scalars`() {

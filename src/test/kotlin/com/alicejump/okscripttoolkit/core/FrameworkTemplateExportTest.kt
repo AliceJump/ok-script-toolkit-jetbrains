@@ -86,7 +86,7 @@ class FrameworkTemplateExportTest {
 
     @Test
     fun `Packed rejects malformed COCO and missing or mismatched referenced images before publication`() {
-        for (failure in listOf("shape", "reference", "dimensions")) {
+        for (failure in listOf("shape", "reference", "dimensions", "empty", "annotation", "image-id", "annotation-id", "category")) {
             val f = fixture()
             var committed = false
             f.service.templateRenderer = TemplateRenderer { request ->
@@ -95,6 +95,19 @@ class FrameworkTemplateExportTest {
                 (images[0] as com.fasterxml.jackson.databind.node.ObjectNode).put("file_name",
                     if (failure == "reference") "images/missing.png" else "images/0.png")
                 if (failure == "dimensions") (images[0] as com.fasterxml.jackson.databind.node.ObjectNode).put("width", 11)
+                if (failure == "image-id") {
+                    (images[0] as com.fasterxml.jackson.databind.node.ObjectNode).put("id", 77)
+                    (source.path("annotations")[0] as com.fasterxml.jackson.databind.node.ObjectNode).put("image_id", 77)
+                }
+                if (failure == "annotation-id") (source.path("annotations")[0] as com.fasterxml.jackson.databind.node.ObjectNode).put("id", 99)
+                if (failure == "category") (source.path("categories")[0] as com.fasterxml.jackson.databind.node.ObjectNode).put("name", "wrong_label")
+                if (failure == "annotation") source.withArray("annotations").removeAll()
+                if (failure == "empty") {
+                    for (name in listOf("images", "annotations", "categories")) source.withArray(name).removeAll()
+                    Files.createDirectories(request.outputDirectory)
+                    Files.writeString(request.outputDirectory.resolve("coco_annotations.json"), source.toString())
+                    return@TemplateRenderer listOf("coco_annotations.json")
+                }
                 Files.copy(f.source.resolve("original.png"), Files.createDirectories(request.outputDirectory.resolve("images")).resolve("0.png"))
                 Files.writeString(request.outputDirectory.resolve("coco_annotations.json"),
                     if (failure == "shape") "{}" else source.toString())
@@ -118,10 +131,90 @@ class FrameworkTemplateExportTest {
         Files.copy(f.source.resolve("original.png"), Files.createDirectories(output.resolve("images")).resolve("0.png"))
         val text = """{"images":[{"id":7,"file_name":"images/0.png","width":12,"height":10},{"id":10,"file_name":"images/0.png","width":12,"height":10}],"categories":[{"id":8,"name":"button"}],"annotations":[{"id":9,"image_id":7,"category_id":8,"bbox":[2,3,4,2]},{"id":11,"image_id":10,"category_id":8,"bbox":[0,0,1,1]}]}"""
         Files.writeString(output.resolve("coco_annotations.json"), text)
-        val native = readNativePackedData(output, listOf("coco_annotations.json", "images/0.png"))
+        val expected = f.service.annotationSnapshot().data
+        expected.images += CocoImage(10, "another.png", 12, 10)
+        expected.annotations += CocoAnnotation(11, 10, 8, intArrayOf(0, 0, 1, 1), 1)
+        val native = readNativePackedData(output, listOf("coco_annotations.json", "images/0.png"), expected)
         assertEquals(listOf(7, 10), native.images.map { it.id })
         assertEquals(listOf(9, 11), native.annotations.map { it.id })
         assertTrue(parseCocoText(text).errors.isNotEmpty(), "authoring validation still rejects duplicate source filenames")
+    }
+
+    @Test
+    fun `Packed accepts a deliberately empty annotation request`() {
+        val f = fixture()
+        f.service.data.annotations.clear()
+        f.service.templateRenderer = TestTemplateRenderer
+        f.service.saveToAssets(f.assets.toString(), false, null, TemplateExportFormat.PACKED) { _, _ -> }
+        val output = parseCocoText(Files.readString(f.assets.resolve("coco_annotations.json")), allowSharedImageFiles = true)
+        assertTrue(output.errors.isEmpty())
+        assertTrue(output.data.images.isEmpty())
+        assertTrue(output.data.annotations.isEmpty())
+        assertTrue(Files.list(f.assets.resolve("images")).use { it.findAny().isEmpty })
+        assertNoTemplateStaging(f.root)
+    }
+
+    @Test
+    fun `Packed child target renders outside the source and cleans native workspace on success and failure`() {
+        for (fail in listOf(false, true)) {
+            val f = fixture()
+            val target = Files.createDirectories(f.source.resolve("runtime"))
+            Files.writeString(Files.createDirectories(target.resolve("images")).resolve("old.png"), "old packed")
+            Files.writeString(target.resolve("coco_annotations.json"), "old coco")
+            val originalImage = Files.readAllBytes(f.source.resolve("original.png"))
+            val originalCoco = Files.readAllBytes(f.source.resolve("coco_annotations.json"))
+            var nativeWorkspace: Path? = null
+            var nativeCoco: ByteArray? = null
+            f.service.templateRenderer = TemplateRenderer { request ->
+                assertFalse(request.outputDirectory.startsWith(f.source))
+                assertFalse(f.source.startsWith(request.outputDirectory))
+                nativeWorkspace = request.outputDirectory.parent
+                val files = TestTemplateRenderer.render(request)
+                nativeCoco = Files.readAllBytes(request.outputDirectory.resolve("coco_annotations.json"))
+                if (fail) error("native rejected the request")
+                files
+            }
+            val publish = { f.service.saveToAssets(target.toString(), false, null, TemplateExportFormat.PACKED) { _, _ -> } }
+            if (fail) {
+                assertFailsWith<IllegalStateException> { publish() }
+                assertEquals("old packed", Files.readString(target.resolve("images/old.png")))
+                assertEquals("old coco", Files.readString(target.resolve("coco_annotations.json")))
+            } else {
+                publish()
+                assertContentEquals(originalImage, Files.readAllBytes(target.resolve("images/0.png")))
+                assertContentEquals(checkNotNull(nativeCoco), Files.readAllBytes(target.resolve("coco_annotations.json")))
+            }
+            assertContentEquals(originalImage, Files.readAllBytes(f.source.resolve("original.png")))
+            assertContentEquals(originalCoco, Files.readAllBytes(f.source.resolve("coco_annotations.json")))
+            assertFalse(Files.exists(checkNotNull(nativeWorkspace)))
+            assertNoTemplateStaging(f.root)
+        }
+    }
+
+    @Test
+    fun `Packed refuses destinations that replace authoring images COCO or enum source files`() {
+        for (overlap in listOf("coco", "image", "enum")) {
+            val f = fixture()
+            var target = f.assets
+            var enum: Path? = null
+            if (overlap == "coco") target = f.source
+            if (overlap == "enum") enum = f.source.resolve("original.png")
+            if (overlap == "image") {
+                target = Files.createDirectories(f.source.resolve("runtime"))
+                Files.copy(f.source.resolve("original.png"), Files.createDirectories(target.resolve("images")).resolve("original.png"))
+                f.service.data.images[0] = f.service.data.images[0].copy(fileName = "runtime/images/original.png")
+            }
+            val originalImage = Files.readAllBytes(f.source.resolve("original.png"))
+            val originalCoco = Files.readAllBytes(f.source.resolve("coco_annotations.json"))
+            f.service.templateRenderer = TemplateRenderer { error("overlap must fail before native rendering") }
+            assertFailsWith<IllegalArgumentException>(overlap) {
+                f.service.saveToAssets(target.toString(), enum != null, enum?.toString(), TemplateExportFormat.PACKED) { _, _ -> }
+            }
+            assertContentEquals(originalImage, Files.readAllBytes(f.source.resolve("original.png")))
+            assertContentEquals(originalCoco, Files.readAllBytes(f.source.resolve("coco_annotations.json")))
+            if (overlap == "image") assertContentEquals(originalImage, Files.readAllBytes(target.resolve("images/original.png")))
+            assertNoTemplateStaging(f.root)
+        }
     }
 
     @Test
@@ -220,5 +313,34 @@ class FrameworkTemplateExportTest {
         assertEquals(raw.path("annotations"), changed.path("annotations"))
         assertEquals(raw.path("info"), changed.path("info"))
         assertEquals(raw.path("images"), changed.path("images"))
+    }
+
+    @Test
+    fun `Split annotation reference edits use the same normalized bbox in validation and native input`() {
+        for (change in listOf("category", "image")) {
+            val f = fixture()
+            val text = Files.readString(f.source.resolve("coco_annotations.json")).replace("[2,3,4,2]", "[0.5,1,2,2]")
+            val data = CocoAnnotationData.parseCoco(json.readTree(text))
+            val name = if (change == "category") {
+                data.categories += CocoCategory(10, "renamed")
+                data.annotations[0] = data.annotations[0].copy(categoryId = 10)
+                "renamed"
+            } else {
+                Files.copy(f.source.resolve("original.png"), f.source.resolve("alternate.png"))
+                data.images += CocoImage(11, "alternate.png", 12, 10)
+                data.annotations[0] = data.annotations[0].copy(imageId = 11)
+                "button"
+            }
+            var rendered = false
+            SplitTemplateExport.export(data, f.source, f.assets, sourceText = text, renderer = TemplateRenderer { request ->
+                rendered = true
+                assertEquals(listOf(1, 1, 2, 2), request.data.path("annotations")[0].path("bbox").map { it.asInt() })
+                assertTrue(request.data.path("annotations")[0].path("bbox").all { it.isIntegralNumber })
+                TestTemplateRenderer.render(request)
+            })
+            assertTrue(rendered)
+            assertTrue(Files.isRegularFile(f.assets.resolve("templates/${name}_12x10_1_1.png")))
+            assertNoTemplateStaging(f.root)
+        }
     }
 }
