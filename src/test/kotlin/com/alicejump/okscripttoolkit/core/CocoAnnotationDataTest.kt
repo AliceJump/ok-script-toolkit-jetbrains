@@ -87,6 +87,47 @@ class CocoAnnotationDataTest {
     }
 
     @Test
+    fun `imports retry when another service creates the selected file without COCO`() {
+        val root = TestTmp.create("ok-coco-import-late-file")
+        val original = image(root, "original.png", 40, 30)
+        val originalBytes = original.readBytes()
+        val directory = original.parentFile
+        val first = root.resolve("first.png")
+        val second = root.resolve("second.png")
+        assertTrue(ImageIO.write(BufferedImage(100, 80, BufferedImage.TYPE_INT_RGB), "png", first))
+        assertTrue(ImageIO.write(BufferedImage(60, 50, BufferedImage.TYPE_INT_RGB), "png", second))
+        val firstBytes = first.readBytes()
+        val secondBytes = second.readBytes()
+        val data = source(root, boxes = false)
+        val other = source(root, boxes = false)
+        var imported = false
+        val racedInput = object : File(second.absolutePath) {
+            override fun exists(): Boolean {
+                // The outer import has captured the directory before this writer creates 1.png.
+                if (!imported) {
+                    imported = true
+                    assertEquals(1, other.importImages(listOf(first), directory))
+                    assertFalse(directory.resolve("coco_annotations.json").exists())
+                }
+                return super.exists()
+            }
+        }
+
+        assertEquals(1, data.importImages(listOf(racedInput), directory))
+        assertTrue(imported)
+        assertTrue(directory.resolve("1.png").readBytes().contentEquals(firstBytes))
+        assertTrue(directory.resolve("2.png").readBytes().contentEquals(secondBytes))
+        assertTrue(original.readBytes().contentEquals(originalBytes))
+        assertTrue(first.readBytes().contentEquals(firstBytes))
+        assertTrue(second.readBytes().contentEquals(secondBytes))
+        assertTrue(data.data.images.isEmpty())
+        assertTrue(other.data.images.isEmpty())
+        assertNull(data.revision)
+        assertNull(other.revision)
+        assertEquals(listOf("1.png", "2.png", "original.png"), directory.listFiles().orEmpty().map { it.name }.sorted())
+    }
+
+    @Test
     fun `explicit image name lookup uses its directory and keeps memory reservations`() {
         val root = TestTmp.create("ok-coco-explicit-name")
         val data = source(root, boxes = false)

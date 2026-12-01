@@ -3,6 +3,8 @@ package com.alicejump.okscripttoolkit.core
 import com.alicejump.okscripttoolkit.TestFileLinks
 import com.alicejump.okscripttoolkit.TestTmp
 import java.awt.image.BufferedImage
+import java.io.IOException
+import java.io.UncheckedIOException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -13,6 +15,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class ScreenshotCaptureTest {
@@ -174,6 +177,50 @@ class ScreenshotCaptureTest {
             })
             assertContentEquals(bytes, Files.readAllBytes(output))
             assertEquals(listOf("shot.$extension"), entries(directory))
+        }
+    }
+
+    @Test
+    fun `cleanup failure preserves the installed screenshot and its successful result`() {
+        for (cleanupFailure in listOf(IOException("delete failed"), UncheckedIOException(IOException("walk failed")))) {
+            val directory = TestTmp.create("ok-screenshot-cleanup-success").toPath()
+            val output = directory.resolve("shot.png")
+            val bytes = byteArrayOf(7, 8, 9)
+            var cleanupAttempted = false
+            assertEquals(output, captureScreenshotToNewFile(output, cleanup = {
+                cleanupAttempted = true
+                throw cleanupFailure
+            }) { staged ->
+                Files.write(staged, bytes)
+                true
+            })
+            assertTrue(cleanupAttempted)
+            assertContentEquals(bytes, Files.readAllBytes(output))
+        }
+    }
+
+    @Test
+    fun `cleanup failure cannot replace the original capture or installation failure`() {
+        for (cleanupFailure in listOf(IOException("delete failed"), UncheckedIOException(IOException("walk failed")))) {
+            val directory = TestTmp.create("ok-screenshot-cleanup-failure").toPath()
+            val output = directory.resolve("shot.png")
+            val original = IOException("capture failed")
+            var cleanupAttempts = 0
+            val cleanup: (Path) -> Unit = { cleanupAttempts++; throw cleanupFailure }
+            val observed = assertFailsWith<IOException> {
+                captureScreenshotToNewFile(output, cleanup = cleanup) { throw original }
+            }
+            assertSame(original, observed)
+            assertFalse(Files.exists(output))
+            assertFailsWith<FileAlreadyExistsException> {
+                captureScreenshotToNewFile(output, cleanup = cleanup) { staged ->
+                    Files.writeString(staged, "captured")
+                    Files.writeString(output, "another writer")
+                    true
+                }
+            }
+            assertEquals(2, cleanupAttempts)
+            assertEquals("another writer", Files.readString(output))
         }
     }
 

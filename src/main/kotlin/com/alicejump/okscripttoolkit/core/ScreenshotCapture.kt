@@ -44,7 +44,15 @@ internal fun captureNextNumberedScreenshot(
 }
 
 /** The worker may replace its private file; installing a screenshot must never replace a public file. */
-internal fun captureScreenshotToNewFile(outputPath: Path, capture: (Path) -> Boolean): Path? {
+internal fun captureScreenshotToNewFile(
+    outputPath: Path,
+    cleanup: (Path) -> Unit = { directory ->
+        Files.walk(directory).use { paths ->
+            paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+        }
+    },
+    capture: (Path) -> Boolean,
+): Path? {
     val absolute = outputPath.toAbsolutePath().normalize()
     val directory = resolveTemplatePhysicalPath(requireNotNull(absolute.parent))
     val destination = directory.resolve(absolute.fileName)
@@ -59,8 +67,10 @@ internal fun captureScreenshotToNewFile(outputPath: Path, capture: (Path) -> Boo
         Files.copy(stagedFile, destination)
         return destination
     } finally {
-        Files.walk(staging).use { paths ->
-            paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+        try {
+            cleanup(staging)
+        } catch (failure: Exception) {
+            Logger.getInstance(ScreenshotCapture::class.java).warn("Could not remove screenshot staging: $staging", failure)
         }
     }
 }

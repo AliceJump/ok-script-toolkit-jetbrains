@@ -4,6 +4,7 @@ import com.alicejump.okscripttoolkit.TestTmp
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
 import java.net.URI
@@ -20,6 +21,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.test.assertSame
 import kotlin.test.assertNull
+import kotlin.test.assertFailsWith
 
 class ScreenshotWorkerTest {
     private fun child(mode: String): Process {
@@ -184,16 +186,94 @@ class ScreenshotWorkerTest {
             }
         }
     }
+
+    @Test
+    fun `termination failure is suppressed on the original request exception`() {
+        val original = IOException("request write failed")
+        val stopFailure = IOException("termination failed")
+        val process = DelayedExitProcess(writeFailure = original, stopFailure = stopFailure)
+        val worker = ScreenshotWorker("unused", "unused", "", {}, launch = { process })
+        try {
+            val observed = assertFailsWith<IOException> { worker.capture(Paths.get("shot.png"), null, "auto") }
+            assertSame(original, observed)
+            assertEquals(listOf(stopFailure), observed.suppressed.toList())
+            assertEquals(1, process.stopAttempts.get())
+        } finally {
+            process.finishExit()
+            worker.dispose()
+        }
+    }
+
+    @Test
+    fun `interrupted request restores its interrupt even when termination fails`() {
+        val stopFailure = IOException("termination failed")
+        val process = DelayedExitProcess(stopFailure = stopFailure)
+        val worker = ScreenshotWorker("unused", "unused", "", {}, launch = { process })
+        val failure = AtomicReference<Throwable>()
+        val interrupted = AtomicReference<Boolean>()
+        val done = CountDownLatch(1)
+        val background = Thread {
+            try {
+                worker.capture(Paths.get("shot.png"), null, "auto")
+            } catch (error: Throwable) {
+                failure.set(error)
+                interrupted.set(Thread.currentThread().isInterrupted)
+            } finally {
+                done.countDown()
+            }
+        }.apply { start() }
+        try {
+            assertTrue(process.requestWritten.await(5, TimeUnit.SECONDS))
+            background.interrupt()
+            assertTrue(done.await(2, TimeUnit.SECONDS))
+            assertTrue(failure.get() is InterruptedException)
+            assertEquals(listOf(stopFailure), failure.get().suppressed.toList())
+            assertEquals(true, interrupted.get())
+            assertEquals(1, process.stopAttempts.get())
+        } finally {
+            process.finishExit()
+            worker.dispose()
+            background.join(2000)
+        }
+    }
+
+    @Test
+    fun `failed termination wait is attempted only once for the request session`() {
+        val process = DelayedExitProcess(rejectStopWait = true)
+        val worker = ScreenshotWorker("unused", "unused", "", {}, timeoutMs = 1, launch = { process })
+        try {
+            val observed = assertFailsWith<IllegalStateException> {
+                worker.capture(Paths.get("shot.png"), null, "auto")
+            }
+            assertEquals("Screenshot worker did not exit after termination", observed.message)
+            assertTrue(observed.suppressed.isEmpty())
+            assertEquals(1, process.stopAttempts.get())
+            assertEquals(1, process.waitAttempts.get())
+        } finally {
+            process.finishExit()
+            worker.dispose()
+        }
+    }
 }
 
 /** Model the OS interval between requesting forced termination and releasing file handles. */
-private class DelayedExitProcess : Process() {
+private class DelayedExitProcess(
+    private val writeFailure: Exception? = null,
+    private val stopFailure: Exception? = null,
+    private val rejectStopWait: Boolean = false,
+) : Process() {
     val requestWritten = CountDownLatch(1)
     val killRequested = CountDownLatch(1)
+    val stopAttempts = AtomicInteger()
+    val waitAttempts = AtomicInteger()
     private val exited = CountDownLatch(1)
     private val stdout = PipedInputStream()
     private val stdoutWriter = PipedOutputStream(stdout)
     private val stdin = object : ByteArrayOutputStream() {
+        override fun write(bytes: ByteArray, offset: Int, length: Int) {
+            writeFailure?.let { throw it }
+            super.write(bytes, offset, length)
+        }
         override fun flush() { requestWritten.countDown() }
     }
 
@@ -202,9 +282,17 @@ private class DelayedExitProcess : Process() {
     override fun getErrorStream() = ByteArrayInputStream(byteArrayOf())
     override fun isAlive() = exited.count != 0L
     override fun destroy() { killRequested.countDown() }
-    override fun destroyForcibly(): Process { destroy(); return this }
+    override fun destroyForcibly(): Process {
+        stopAttempts.incrementAndGet()
+        destroy()
+        stopFailure?.let { throw it }
+        return this
+    }
     override fun waitFor(): Int { exited.await(); return 1 }
-    override fun waitFor(timeout: Long, unit: TimeUnit) = exited.await(timeout, unit)
+    override fun waitFor(timeout: Long, unit: TimeUnit): Boolean {
+        waitAttempts.incrementAndGet()
+        return !rejectStopWait && exited.await(timeout, unit)
+    }
     override fun exitValue(): Int {
         check(!isAlive()) { "Process has not exited" }
         return 1

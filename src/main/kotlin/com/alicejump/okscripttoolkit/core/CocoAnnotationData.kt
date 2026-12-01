@@ -625,9 +625,10 @@ open class CocoAnnotationData(
                     var retry = false
                     // Reserve the file, not its parent: an export may be a harmless child of the source directory.
                     val imported = TemplateExportLocks.withResources(targetFile.toPath()) {
-                        // Another service may have registered this name before our reservation began.
+                        // Another service may have created or registered this name before our reservation began.
                         // Read only the target files; importing must not reload or update this service's COCO.
-                        val reserved = reservedImageNames(directory.toPath())
+                        val reserved = reservedImageNames(directory.toPath()) +
+                            directory.listFiles().orEmpty().map { it.nameWithoutExtension }
                         if (next.toString() in reserved) {
                             occupiedNames.addAll(reserved)
                             retry = true

@@ -55,12 +55,18 @@ internal class ScreenshotWorker(
         check(!disposed) { "Screenshot worker disposed" }
         idle?.cancel(false)
         var inFlight: Session? = null
+        var stopAttempted: Session? = null
+        fun stopOnce(current: Session?) {
+            if (current == null || current === stopAttempted) return
+            stopAttempted = current
+            stop(current)
+        }
         try {
             repeat(2) {
                 val current = session ?: start().also {
                     session = it
                     if (disposed) {
-                        stop()
+                        stopOnce(it)
                         error("Screenshot worker disposed")
                     }
                 }
@@ -71,14 +77,14 @@ internal class ScreenshotWorker(
                 current.process.outputStream.flush()
                 val reply = current.replies.poll(timeoutMs, TimeUnit.MILLISECONDS)
                 if (reply == null) {
-                    stop(current)
+                    stopOnce(current)
                     return Reply(id, false, "Screenshot worker timed out")
                 }
                 if (reply.restart) {
-                    stop(current)
+                    stopOnce(current)
                 } else {
                     if (reply.id != id || disposed) {
-                        stop(current)
+                        stopOnce(current)
                         return Reply(id, false, reply.error.ifBlank { "Screenshot worker exited" })
                     }
                     return reply
@@ -86,8 +92,13 @@ internal class ScreenshotWorker(
             }
             return Reply(nextId, false, "Screenshot sources changed repeatedly")
         } catch (e: Exception) {
-            stop(inFlight ?: session)
-            if (e is InterruptedException) Thread.currentThread().interrupt()
+            try {
+                stopOnce(inFlight ?: session)
+            } catch (stopFailure: Exception) {
+                if (stopFailure !== e) e.addSuppressed(stopFailure)
+            } finally {
+                if (e is InterruptedException) Thread.currentThread().interrupt()
+            }
             throw e
         } finally {
             if (!disposed && session != null) {
