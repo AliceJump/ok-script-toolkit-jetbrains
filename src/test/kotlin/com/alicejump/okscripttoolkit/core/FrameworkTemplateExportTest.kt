@@ -12,6 +12,9 @@ import java.lang.reflect.Proxy
 import java.nio.charset.CharacterCodingException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -345,10 +348,14 @@ class FrameworkTemplateExportTest {
             Files.write(otherSource.resolve("original.png"), sourceImage)
             Files.writeString(otherSource.resolve("coco_annotations.json"), sourceCoco.toString(Charsets.UTF_8).replace("button", "other"))
             var switched = false
-            f.service.templateRenderer = TemplateRenderer { request ->
-                assertEquals(f.source, request.sourceDirectory)
-                assertEquals("button", request.data.path("categories")[0].path("name").asText())
-                TestTemplateRenderer.render(request)
+            f.service.templateRendererFactory = { projectDirectory ->
+                assertEquals(f.root.toString(), projectDirectory)
+                TemplateRenderer { request ->
+                    assertEquals(f.root.toString(), projectDirectory, "the renderer keeps the project that selected its interpreter and working directory")
+                    assertEquals(f.source, request.sourceDirectory)
+                    assertEquals("button", request.data.path("categories")[0].path("name").asText())
+                    TestTemplateRenderer.render(request)
+                }
             }
             f.service.saveToAssets(f.assets.toString(), false, null, format) { _, _ ->
                 if (!switched) {
@@ -368,6 +375,70 @@ class FrameworkTemplateExportTest {
             }
             assertContentEquals(sourceCoco, Files.readAllBytes(f.source.resolve("coco_annotations.json")))
             assertContentEquals(sourceImage, Files.readAllBytes(f.source.resolve("original.png")))
+            assertNoTemplateStaging(f.root)
+        }
+    }
+
+    @Test
+    fun `concurrent project load cannot mix identical authoring JSON with another projects image or renderer`() {
+        for (format in TemplateExportFormat.entries) {
+            val f = fixture()
+            val originalImage = Files.readAllBytes(f.source.resolve("original.png"))
+            val originalCoco = Files.readAllBytes(f.source.resolve("coco_annotations.json"))
+            val otherRoot = Files.createDirectories(f.root.resolve("other-project"))
+            val otherSource = Files.createDirectories(otherRoot.resolve("ok_templates"))
+            Files.write(otherSource.resolve("coco_annotations.json"), originalCoco)
+            val otherImage = BufferedImage(12, 10, BufferedImage.TYPE_INT_RGB)
+            for (y in 0 until otherImage.height) for (x in 0 until otherImage.width) otherImage.setRGB(x, y, 0x654321)
+            try { assertTrue(ImageIO.write(otherImage, "png", otherSource.resolve("original.png").toFile())) }
+            finally { otherImage.flush() }
+
+            val capturedSnapshot = CountDownLatch(1)
+            val finishCapture = CountDownLatch(1)
+            val loadStarted = CountDownLatch(1)
+            val loadFinished = CountDownLatch(1)
+            f.service.templateRendererFactory = { projectDirectory ->
+                // The factory runs after the data snapshot and before its paths are captured.
+                assertTrue(Thread.holdsLock(f.service), "snapshot and source paths must share load's monitor")
+                assertEquals(f.root.toString(), projectDirectory)
+                capturedSnapshot.countDown()
+                check(finishCapture.await(10, TimeUnit.SECONDS))
+                TemplateRenderer { request ->
+                    assertEquals(f.root.toString(), projectDirectory)
+                    assertEquals(f.source, request.sourceDirectory)
+                    assertEquals(mapOf("7" to templateSourceHash(originalImage)), request.sourceHashes)
+                    TestTemplateRenderer.render(request)
+                }
+            }
+            val export = CompletableFuture.runAsync {
+                f.service.saveToAssets(f.assets.toString(), false, null, format) { _, _ ->
+                    check(loadFinished.await(10, TimeUnit.SECONDS))
+                }
+            }
+            var reload: CompletableFuture<Void>? = null
+            try {
+                assertTrue(capturedSnapshot.await(10, TimeUnit.SECONDS))
+                reload = CompletableFuture.runAsync {
+                    loadStarted.countDown()
+                    try { f.service.load(otherRoot.toString(), "ok_templates") }
+                    finally { loadFinished.countDown() }
+                }
+                assertTrue(loadStarted.await(10, TimeUnit.SECONDS))
+            } finally { finishCapture.countDown() }
+            export.get(10, TimeUnit.SECONDS)
+            checkNotNull(reload).get(10, TimeUnit.SECONDS)
+
+            assertEquals(otherSource.resolve("coco_annotations.json"), f.service.annotationFile)
+            if (format == TemplateExportFormat.PACKED) {
+                assertContentEquals(originalImage, Files.readAllBytes(f.assets.resolve("images/0.png")))
+            } else {
+                val output = ImageIO.read(f.assets.resolve("templates/button_12x10_2_3.png").toFile())
+                val original = ImageIO.read(f.source.resolve("original.png").toFile())
+                try { assertEquals(original.getRGB(2, 3), output.getRGB(0, 0)) }
+                finally { output.flush(); original.flush() }
+            }
+            assertContentEquals(originalCoco, Files.readAllBytes(f.source.resolve("coco_annotations.json")))
+            assertContentEquals(originalImage, Files.readAllBytes(f.source.resolve("original.png")))
             assertNoTemplateStaging(f.root)
         }
     }

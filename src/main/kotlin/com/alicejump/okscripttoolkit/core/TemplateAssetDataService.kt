@@ -32,8 +32,9 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
     }
 
     private var projectDir: String = ""
-    internal var templateRenderer = TemplateRenderer { request ->
-        FrameworkTemplateExport.render(project, projectDir, request)
+    internal var templateRenderer: TemplateRenderer? = null
+    internal var templateRendererFactory: (String) -> TemplateRenderer = { directory ->
+        TemplateRenderer { request -> FrameworkTemplateExport.render(project, directory, request) }
     }
 
     @Synchronized
@@ -67,7 +68,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         reservation: TemplateExportReservation? = null,
         onProgress: (Int, Int) -> Unit,
     ) {
-        check(readErrors.isEmpty()) { OkScriptToolkitBundle.message("templateAsset.sourceInvalid") }
+        val source = captureExportSource()
         // 枚举输出路径**先算出来、先校验，在所有写入之前**：越界就抛，此时 assets/COCO
         // 一个字节都还没动。放到写完 COCO 之后再校验的话，用户会看到"一半成功" ——
         // 资产已经更新、枚举没生成，而且文件被丢到了项目外面。
@@ -81,20 +82,20 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             null
         }
         if (enumFile != null) {
-            require(isPathInsideRoot(projectDir, enumFile)) {
+            require(isPathInsideRoot(source.projectDirectory, enumFile)) {
                 OkScriptToolkitBundle.message("templateAsset.exportEnumPathInvalid")
             }
         }
 
         if (format == TemplateExportFormat.SPLIT) {
-            require(isPathInsideRoot(projectDir, Paths.get(targetFolder, "templates").toString())) {
+            require(isPathInsideRoot(source.projectDirectory, Paths.get(targetFolder, "templates").toString())) {
                 OkScriptToolkitBundle.message("templateAsset.splitSourceOverlap")
             }
-            val snapshot = annotationSnapshot()
-            val requireSourceUnchanged = sourceSnapshotGuard(snapshot)
+            val snapshot = source.snapshot
+            val requireSourceUnchanged = sourceSnapshotGuard(source)
             try {
                 SplitTemplateExport.export(
-                    snapshot.data, checkNotNull(templateFolder), Paths.get(targetFolder), snapshot.revision,
+                    snapshot.data, source.directory, Paths.get(targetFolder), snapshot.revision,
                     enumFile?.let(Paths::get),
                     { staged, labels -> generateLabelEnum(staged.toString(), labels, enumFile!!, enumClassName) },
                     expectedEnumRevision = expectedEnumRevision,
@@ -102,7 +103,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
                     reservation = reservation,
                     onProgress = onProgress,
                     renderer = TemplateRenderer { request ->
-                        templateRenderer.render(request).also { requireSourceUnchanged() }
+                        source.renderer.render(request).also { requireSourceUnchanged() }
                     },
                 )
             } catch (published: PublishedTemplateBackupsChangedException) {
@@ -117,11 +118,11 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             val enumTarget = enumFile?.let(Paths::get)
             val originalEnumRevision = enumTarget?.let { expectedEnumRevision ?: readTemplateFileRevision(it) }
             if (enumTarget != null && originalEnumRevision != null) requireEnumRevision(enumTarget, originalEnumRevision)
-            savePackedToAssets(targetFolder, enumFile, originalEnumRevision, enumClassName, beforeCommit, onProgress)
+            savePackedToAssets(source, targetFolder, enumFile, originalEnumRevision, enumClassName, beforeCommit, onProgress)
         }
     }
 
-    private fun savePackedToAssets(targetFolder: String, enumFile: String?, originalEnumRevision: TemplateFileRevision?, enumClassName: String?, beforeCommit: () -> Unit, onProgress: (Int, Int) -> Unit) {
+    private fun savePackedToAssets(source: ExportSource, targetFolder: String, enumFile: String?, originalEnumRevision: TemplateFileRevision?, enumClassName: String?, beforeCommit: () -> Unit, onProgress: (Int, Int) -> Unit) {
         val requestedTarget = Paths.get(targetFolder)
         val requestedImages = requestedTarget.resolve("images")
         val requestedEnum = enumFile?.let(Paths::get)
@@ -141,14 +142,14 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         }
         requireMovableImages()
 
-        val snapshot = annotationSnapshot()
-        val requireSourceUnchanged = sourceSnapshotGuard(snapshot)
+        val snapshot = source.snapshot
+        val requireSourceUnchanged = sourceSnapshotGuard(source)
         val nativeData = frameworkExportData(snapshot.data, snapshot.revision)
-        val sourceDirectory = checkNotNull(templateFolder)
-        val physicalSource = resolveTemplatePhysicalPath(sourceDirectory)
+        val sourceDirectory = source.directory
+        val physicalSource = source.physicalDirectory
         val cocoTarget = targetDir.resolve("coco_annotations.json")
         val sourceFiles = snapshot.data.images.map { sourceDirectory.resolve(it.fileName) } +
-            listOf(sourceDirectory.resolve("coco_annotations.json"))
+            listOf(source.annotationFile)
         fun requireSourceFilesPreserved() {
             val physicalCoco = resolveTemplatePhysicalPath(cocoTarget)
             require(sourceFiles.none { file ->
@@ -196,7 +197,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         }
         val request = TemplateRenderRequest(TemplateExportFormat.PACKED, sourceDirectory,
             nativeOutput, nativeData, previousCoco, sourceHashes)
-        val renderedFiles = templateRenderer.render(request)
+        val renderedFiles = source.renderer.render(request)
         requireSourceUnchanged()
         val nativeFiles = validateTemplateRenderOutput(request, renderedFiles)
         val croppedCoco = readNativePackedData(nativeOutput, nativeFiles, snapshot.data)
@@ -342,10 +343,34 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         }
     }
 
-    /** Keep the paths protected by an export tied to the accepted authoring snapshot. */
-    private fun sourceSnapshotGuard(expected: CocoAnnotationSnapshot): () -> Unit {
+    private data class ExportSource(
+        val projectDirectory: String,
+        val snapshot: CocoAnnotationSnapshot,
+        val directory: Path,
+        val physicalDirectory: Path,
+        val annotationFile: Path,
+        val physicalAnnotationFile: Path,
+        val renderer: TemplateRenderer,
+    )
+
+    /** load() uses this monitor too: a snapshot, its files and its Python environment form one unit. */
+    @Synchronized
+    private fun captureExportSource(): ExportSource {
+        check(readErrors.isEmpty()) { OkScriptToolkitBundle.message("templateAsset.sourceInvalid") }
+        val directory = projectDir
+        val snapshot = annotationSnapshot()
+        val renderer = templateRenderer ?: templateRendererFactory(directory)
+        val sourceDirectory = checkNotNull(templateFolder)
         val sourceFile = checkNotNull(annotationFile)
-        val physicalSource = resolveTemplatePhysicalPath(sourceFile)
+        return ExportSource(directory, snapshot, sourceDirectory, resolveTemplatePhysicalPath(sourceDirectory),
+            sourceFile, resolveTemplatePhysicalPath(sourceFile), renderer)
+    }
+
+    /** Keep the paths protected by an export tied to the accepted authoring snapshot. */
+    private fun sourceSnapshotGuard(captured: ExportSource): () -> Unit {
+        val expected = captured.snapshot
+        val sourceFile = captured.annotationFile
+        val physicalSource = captured.physicalAnnotationFile
         val source = readTemplateFileSnapshot(physicalSource)
         val changed = { IllegalStateException(OkScriptToolkitBundle.message("templateAsset.exportSourceChanged")) }
         val acceptedText = expected.revision
