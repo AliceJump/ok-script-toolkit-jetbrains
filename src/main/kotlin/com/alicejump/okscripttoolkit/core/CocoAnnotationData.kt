@@ -396,7 +396,7 @@ open class CocoAnnotationData(
         try {
             // Publishers own separate services; their destination reservations also protect registrations.
             val images = templateFolder?.let { directory -> data.images.map { directory.resolve(it.fileName) } }.orEmpty()
-            return TemplateExportLocks.withResources(target, additionalResources = images) {
+            val written = TemplateExportLocks.withResources(target, additionalResources = images) {
                 if (legacy && Files.isRegularFile(target)) {
                     Files.copy(target, target.resolveSibling(target.fileName.toString() + ".pre-coco." + java.util.UUID.randomUUID() + ".bak"))
                 }
@@ -404,9 +404,10 @@ open class CocoAnnotationData(
                 revision = text
                 legacy = false
                 cocoData = data
-                AnnotationDataChanges.notify(target)
                 true
             }
+            if (written) AnnotationDataChanges.notify(target)
+            return written
         } catch (e: Exception) {
             LOG.warn("Failed to save COCO data", e)
             lastError = "write"
