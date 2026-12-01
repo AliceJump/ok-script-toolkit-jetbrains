@@ -246,7 +246,7 @@ object SplitTemplateExport {
             val nativeFiles = validateTemplateRenderOutput(request, renderer.render(request))
             require(nativeFiles.toSet() == seen.values.toSet()) { message("templateAsset.nativeOutputInvalid") }
             for (filename in nativeFiles) {
-                val image = RuntimeTemplateSources.readCompleteImage(rendered.resolve(filename))
+                val image = RuntimeTemplateSources.readCompletePng(rendered.resolve(filename))
                 try {
                     require((image.width to image.height) == dimensions.getValue(filename)) { message("templateAsset.nativeOutputInvalid") }
                 } finally { image.flush() }

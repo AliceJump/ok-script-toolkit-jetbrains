@@ -91,16 +91,19 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
                 OkScriptToolkitBundle.message("templateAsset.splitSourceOverlap")
             }
             val snapshot = annotationSnapshot()
+            val requireSourceUnchanged = sourceSnapshotGuard(snapshot)
             try {
                 SplitTemplateExport.export(
                     snapshot.data, checkNotNull(templateFolder), Paths.get(targetFolder), snapshot.revision,
                     enumFile?.let(Paths::get),
                     { staged, labels -> generateLabelEnum(staged.toString(), labels, enumFile!!, enumClassName) },
                     expectedEnumRevision = expectedEnumRevision,
-                    beforeCommit = beforeCommit,
+                    beforeCommit = { beforeCommit(); requireSourceUnchanged() },
                     reservation = reservation,
                     onProgress = onProgress,
-                    renderer = templateRenderer,
+                    renderer = TemplateRenderer { request ->
+                        templateRenderer.render(request).also { requireSourceUnchanged() }
+                    },
                 )
             } catch (published: PublishedTemplateBackupsChangedException) {
                 AnnotationDataChanges.notify(Paths.get(targetFolder, "templates"))
@@ -139,6 +142,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         requireMovableImages()
 
         val snapshot = annotationSnapshot()
+        val requireSourceUnchanged = sourceSnapshotGuard(snapshot)
         val nativeData = frameworkExportData(snapshot.data, snapshot.revision)
         val sourceDirectory = checkNotNull(templateFolder)
         val physicalSource = resolveTemplatePhysicalPath(sourceDirectory)
@@ -192,7 +196,9 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         }
         val request = TemplateRenderRequest(TemplateExportFormat.PACKED, sourceDirectory,
             nativeOutput, nativeData, previousCoco, sourceHashes)
-        val nativeFiles = validateTemplateRenderOutput(request, templateRenderer.render(request))
+        val renderedFiles = templateRenderer.render(request)
+        requireSourceUnchanged()
+        val nativeFiles = validateTemplateRenderOutput(request, renderedFiles)
         val croppedCoco = readNativePackedData(nativeOutput, nativeFiles, snapshot.data)
         if (nativeOutput != stagedNative) {
             for (name in nativeFiles) {
@@ -254,6 +260,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             Files.createDirectories(move.backup.parent)
         }
         beforeCommit()
+        requireSourceUnchanged()
         check(resolveTemplatePhysicalPath(requestedTarget) == targetDir && resolveTemplatePhysicalPath(requestedImages) == physicalImages) {
             OkScriptToolkitBundle.message("templateAsset.exportOptionsChanged")
         }
@@ -332,6 +339,31 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
                 enumStagingRoot?.toFile()?.deleteRecursively()
                 enumWorkspace?.toFile()?.deleteRecursively()
             }
+        }
+    }
+
+    /** Keep the paths protected by an export tied to the accepted authoring snapshot. */
+    private fun sourceSnapshotGuard(expected: CocoAnnotationSnapshot): () -> Unit {
+        val sourceFile = checkNotNull(annotationFile)
+        val physicalSource = resolveTemplatePhysicalPath(sourceFile)
+        val source = readTemplateFileSnapshot(physicalSource)
+        val changed = { IllegalStateException(OkScriptToolkitBundle.message("templateAsset.exportSourceChanged")) }
+        val acceptedText = expected.revision
+        if (acceptedText == null) {
+            if (source.revision != TemplateFileRevision.Missing) throw changed()
+        } else if (source.revision == TemplateFileRevision.Missing ||
+            !source.bytes.contentEquals(acceptedText.toByteArray(Charsets.UTF_8))) throw changed()
+        val expectedData = serializeCoco(expected.data)
+        return {
+            if (resolveTemplatePhysicalPath(sourceFile) != physicalSource) throw changed()
+            synchronized(this) {
+                // A shared service can load another project while this export owns its frozen source.
+                if (annotationFile?.let(::resolveTemplatePhysicalPath) == physicalSource) {
+                    val current = annotationSnapshot()
+                    if (current.revision != expected.revision || serializeCoco(current.data) != expectedData) throw changed()
+                }
+            }
+            requireTemplateFileRevision(physicalSource, source.revision, changed)
         }
     }
 

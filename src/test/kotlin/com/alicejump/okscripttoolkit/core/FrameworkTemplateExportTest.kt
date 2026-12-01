@@ -1,7 +1,10 @@
 package com.alicejump.okscripttoolkit.core
 
+import com.alicejump.okscripttoolkit.OkScriptToolkitBundle
+import com.alicejump.okscripttoolkit.TestFileLinks
 import com.alicejump.okscripttoolkit.TestTmp
 import com.alicejump.okscripttoolkit.assertNoTemplateStaging
+import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.intellij.openapi.project.Project
 import java.awt.image.BufferedImage
@@ -240,6 +243,180 @@ class FrameworkTemplateExportTest {
             assertContentEquals(originalImage, Files.readAllBytes(f.source.resolve("original.png")))
             assertContentEquals(originalCoco, Files.readAllBytes(f.source.resolve("coco_annotations.json")))
             if (overlap == "image") assertContentEquals(originalImage, Files.readAllBytes(target.resolve("images/original.png")))
+            assertNoTemplateStaging(f.root)
+        }
+    }
+
+    @Test
+    fun `authoring COCO changed during rendering or final callback preserves newly registered source images`() {
+        for (format in TemplateExportFormat.entries) for (phase in listOf("render", "commit")) {
+            val f = fixture()
+            val target = if (format == TemplateExportFormat.PACKED) Files.createDirectories(f.source.resolve("runtime")) else f.assets
+            val images = Files.createDirectories(target.resolve("images"))
+            val oldImage = Files.writeString(images.resolve("old.png"), "old packed")
+            val oldCoco = Files.writeString(target.resolve("coco_annotations.json"), "old coco")
+            val oldSplit = Files.writeString(Files.createDirectories(target.resolve("templates")).resolve("old_12x10_0_0.png"), "old split")
+            val enum = Files.writeString(f.root.resolve("Labels.py"), "old enum")
+            val originalImage = Files.readAllBytes(f.source.resolve("original.png"))
+            val authoring = f.source.resolve("coco_annotations.json")
+            val newImage = if (format == TemplateExportFormat.PACKED) images.resolve("new-source.png") else f.source.resolve("new-source.png")
+            var updatedAuthoring: String? = null
+            var nativeWorkspace: Path? = null
+            fun addSourceImage() {
+                Files.write(newImage, originalImage)
+                val current = json.readTree(Files.readString(authoring)) as com.fasterxml.jackson.databind.node.ObjectNode
+                current.withArray("images").add(json.createObjectNode().put("id", 17)
+                    .put("file_name", f.source.relativize(newImage).toString().replace('\\', '/')).put("width", 12).put("height", 10))
+                val annotation = json.createObjectNode().put("id", 18).put("image_id", 17).put("category_id", 8)
+                annotation.set<JsonNode>("bbox", json.createArrayNode().add(1).add(1).add(2).add(2))
+                current.withArray("annotations").add(annotation)
+                updatedAuthoring = current.toString()
+                Files.writeString(authoring, checkNotNull(updatedAuthoring))
+            }
+            f.service.templateRenderer = TemplateRenderer { request ->
+                nativeWorkspace = request.outputDirectory.parent
+                TestTemplateRenderer.render(request).also { if (phase == "render") addSourceImage() }
+            }
+            val error = assertFailsWith<IllegalStateException>("$format/$phase") {
+                f.service.saveToAssets(target.toString(), true, enum.toString(), format,
+                    expectedEnumRevision = readTemplateFileRevision(enum),
+                    beforeCommit = { if (phase == "commit") addSourceImage() }) { _, _ -> }
+            }
+            assertEquals(OkScriptToolkitBundle.message("templateAsset.exportSourceChanged"), error.message)
+            assertEquals(checkNotNull(updatedAuthoring), Files.readString(authoring))
+            assertContentEquals(originalImage, Files.readAllBytes(newImage))
+            assertContentEquals(originalImage, Files.readAllBytes(f.source.resolve("original.png")))
+            assertEquals("old packed", Files.readString(oldImage))
+            assertEquals("old coco", Files.readString(oldCoco))
+            assertEquals("old split", Files.readString(oldSplit))
+            assertEquals("old enum", Files.readString(enum))
+            assertFalse(Files.exists(checkNotNull(nativeWorkspace)))
+            assertNoTemplateStaging(f.root)
+        }
+    }
+
+    @Test
+    fun `in-memory source registration during rendering or final callback preserves the new source image`() {
+        for (format in TemplateExportFormat.entries) for (phase in listOf("render", "commit")) {
+            val f = fixture()
+            val target = if (format == TemplateExportFormat.PACKED) Files.createDirectories(f.source.resolve("runtime")) else f.assets
+            val images = Files.createDirectories(target.resolve("images"))
+            val oldImage = Files.writeString(images.resolve("old.png"), "old packed")
+            val oldCoco = Files.writeString(target.resolve("coco_annotations.json"), "old coco")
+            val oldSplit = Files.writeString(Files.createDirectories(target.resolve("templates")).resolve("old_12x10_0_0.png"), "old split")
+            val sourceCoco = Files.readAllBytes(f.source.resolve("coco_annotations.json"))
+            val sourceImage = Files.readAllBytes(f.source.resolve("original.png"))
+            val enum = Files.writeString(f.root.resolve("Labels.py"), "old enum")
+            val newImage = if (format == TemplateExportFormat.PACKED) images.resolve("new-source.png") else f.source.resolve("new-source.png")
+            fun addSourceImage() {
+                Files.write(newImage, sourceImage)
+                f.service.data.images += CocoImage(17, f.source.relativize(newImage).toString().replace('\\', '/'), 12, 10)
+                f.service.data.annotations += CocoAnnotation(18, 17, 8, intArrayOf(1, 1, 2, 2), 4)
+            }
+            f.service.templateRenderer = TemplateRenderer { request ->
+                TestTemplateRenderer.render(request).also { if (phase == "render") addSourceImage() }
+            }
+            val error = assertFailsWith<IllegalStateException>("$format/$phase") {
+                f.service.saveToAssets(target.toString(), true, enum.toString(), format,
+                    expectedEnumRevision = readTemplateFileRevision(enum),
+                    beforeCommit = { if (phase == "commit") addSourceImage() }) { _, _ -> }
+            }
+            assertEquals(OkScriptToolkitBundle.message("templateAsset.exportSourceChanged"), error.message)
+            assertEquals(17, f.service.data.images.last().id)
+            assertContentEquals(sourceImage, Files.readAllBytes(newImage))
+            assertEquals("old packed", Files.readString(oldImage))
+            assertEquals("old coco", Files.readString(oldCoco))
+            assertEquals("old split", Files.readString(oldSplit))
+            assertEquals("old enum", Files.readString(enum))
+            assertContentEquals(sourceCoco, Files.readAllBytes(f.source.resolve("coco_annotations.json")))
+            assertContentEquals(sourceImage, Files.readAllBytes(f.source.resolve("original.png")))
+            assertNoTemplateStaging(f.root)
+        }
+    }
+
+    @Test
+    fun `both formats preserve the frozen source when progress reloads the shared service from another project`() {
+        for (format in TemplateExportFormat.entries) {
+            val f = fixture()
+            val sourceCoco = Files.readAllBytes(f.source.resolve("coco_annotations.json"))
+            val sourceImage = Files.readAllBytes(f.source.resolve("original.png"))
+            val otherRoot = Files.createDirectories(f.root.resolve("other-project"))
+            val otherSource = Files.createDirectories(otherRoot.resolve("ok_templates"))
+            Files.write(otherSource.resolve("original.png"), sourceImage)
+            Files.writeString(otherSource.resolve("coco_annotations.json"), sourceCoco.toString(Charsets.UTF_8).replace("button", "other"))
+            var switched = false
+            f.service.templateRenderer = TemplateRenderer { request ->
+                assertEquals(f.source, request.sourceDirectory)
+                assertEquals("button", request.data.path("categories")[0].path("name").asText())
+                TestTemplateRenderer.render(request)
+            }
+            f.service.saveToAssets(f.assets.toString(), false, null, format) { _, _ ->
+                if (!switched) {
+                    switched = true
+                    f.service.load(otherRoot.toString(), "ok_templates")
+                }
+            }
+            assertTrue(switched)
+            assertEquals("other", f.service.data.categories.single().name)
+            if (format == TemplateExportFormat.PACKED) {
+                val output = json.readTree(Files.readString(f.assets.resolve("coco_annotations.json")))
+                assertEquals("button", output.path("categories")[0].path("name").asText())
+                assertContentEquals(sourceImage, Files.readAllBytes(f.assets.resolve("images/0.png")))
+            } else {
+                assertTrue(Files.isRegularFile(f.assets.resolve("templates/button_12x10_2_3.png")))
+                assertFalse(Files.exists(f.assets.resolve("templates/other_12x10_2_3.png")))
+            }
+            assertContentEquals(sourceCoco, Files.readAllBytes(f.source.resolve("coco_annotations.json")))
+            assertContentEquals(sourceImage, Files.readAllBytes(f.source.resolve("original.png")))
+            assertNoTemplateStaging(f.root)
+        }
+    }
+
+    @Test
+    fun `source revision guards accept a stable authoring COCO symlink`() {
+        for (format in TemplateExportFormat.entries) {
+            val f = fixture()
+            val authoring = f.source.resolve("coco_annotations.json")
+            val backing = Files.move(authoring, f.root.resolve("authoring.json"))
+            val original = Files.readAllBytes(backing)
+            TestFileLinks.createSymbolicLink(authoring, backing)
+            f.service.load(f.root.toString(), "ok_templates")
+            f.service.templateRenderer = TestTemplateRenderer
+            f.service.saveToAssets(f.assets.toString(), false, null, format) { _, _ -> }
+            assertTrue(Files.isSymbolicLink(authoring))
+            assertContentEquals(original, Files.readAllBytes(backing))
+            val output = if (format == TemplateExportFormat.PACKED) "images/0.png" else "templates/button_12x10_2_3.png"
+            assertTrue(Files.isRegularFile(f.assets.resolve(output)))
+            assertNoTemplateStaging(f.root)
+        }
+    }
+
+    @Test
+    fun `native BMP and JPEG files named png cannot replace either published format or enums`() {
+        for (format in TemplateExportFormat.entries) for (encoding in listOf("BMP", "JPEG")) {
+            val f = fixture()
+            val sourceImage = Files.readAllBytes(f.source.resolve("original.png"))
+            val enum = Files.writeString(f.root.resolve("Labels.py"), "old enum")
+            var beforeCommit = false
+            f.service.templateRenderer = TemplateRenderer { request ->
+                TestTemplateRenderer.render(request).also { files ->
+                    for (name in files.filter { it.endsWith(".png") }) {
+                        val file = request.outputDirectory.resolve(name).toFile()
+                        val image = checkNotNull(ImageIO.read(file))
+                        try { assertTrue(ImageIO.write(image, encoding, file)) } finally { image.flush() }
+                    }
+                }
+            }
+            assertFailsWith<IllegalArgumentException>("$format/$encoding") {
+                f.service.saveToAssets(f.assets.toString(), true, enum.toString(), format,
+                    expectedEnumRevision = readTemplateFileRevision(enum), beforeCommit = { beforeCommit = true }) { _, _ -> }
+            }
+            assertFalse(beforeCommit)
+            assertEquals("old packed", Files.readString(f.assets.resolve("images/old.png")))
+            assertEquals("old coco", Files.readString(f.assets.resolve("coco_annotations.json")))
+            assertEquals("old split", Files.readString(f.assets.resolve("templates/old_12x10_0_0.png")))
+            assertEquals("old enum", Files.readString(enum))
+            assertContentEquals(sourceImage, Files.readAllBytes(f.source.resolve("original.png")))
             assertNoTemplateStaging(f.root)
         }
     }
