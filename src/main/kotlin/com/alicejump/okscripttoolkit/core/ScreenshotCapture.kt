@@ -8,11 +8,62 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.util.ui.UIUtil
 import java.io.File
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+
+/** Recheck numbered names after reserving the exact physical destination. */
+internal fun captureNextNumberedScreenshot(
+    directory: Path,
+    nextImageName: (Path) -> String,
+    isCancelled: () -> Boolean = { false },
+    capture: (Path) -> String?,
+): String? {
+    val physicalDirectory = resolveTemplatePhysicalPath(directory)
+    while (true) {
+        if (isCancelled()) return ScreenshotCapture.CANCELLED
+        val name = nextImageName(physicalDirectory)
+        val output = physicalDirectory.resolve("$name.png")
+        var retry = false
+        val result = TemplateExportLocks.withResources(output) {
+            if (isCancelled()) return@withResources ScreenshotCapture.CANCELLED
+            if (nextImageName(physicalDirectory) != name) {
+                retry = true
+                return@withResources null
+            }
+            Files.createDirectories(physicalDirectory)
+            capture(output)
+        }
+        // withResources releases the stale candidate before selecting another name.
+        if (!retry) return result
+    }
+}
+
+/** The worker may replace its private file; installing a screenshot must never replace a public file. */
+internal fun captureScreenshotToNewFile(outputPath: Path, capture: (Path) -> Boolean): Path? {
+    val absolute = outputPath.toAbsolutePath().normalize()
+    val directory = resolveTemplatePhysicalPath(requireNotNull(absolute.parent))
+    val destination = directory.resolve(absolute.fileName)
+    if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) throw FileAlreadyExistsException(destination.toString())
+    Files.createDirectories(directory)
+    val staging = Files.createTempDirectory(directory, ".ok-screenshot-")
+    try {
+        val stagedFile = staging.resolve(destination.fileName)
+        if (!capture(stagedFile)) return null
+        check(Files.isRegularFile(stagedFile, LinkOption.NOFOLLOW_LINKS)) { "file not created" }
+        // No REPLACE_EXISTING: the provider exclusively creates the destination even if a writer arrived mid-capture.
+        Files.copy(stagedFile, destination)
+        return destination
+    } finally {
+        Files.walk(staging).use { paths ->
+            paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+        }
+    }
+}
 
 /**
  * 游戏窗口截图采集（对齐 VSCode 版 handleScreenshot + probeWindowConfig）：
@@ -214,17 +265,12 @@ class ScreenshotCapture(private val project: Project) {
                 ?.let { OkScriptToolkitSettings.normalizeCaptureMethod(it) }
                 ?: OkScriptToolkitSettings.getInstance(project).captureMethod()
             LOG.info("capture.request python=$pythonPath project=$projectDir method=$method output=$outputPath")
-            val result = project.getService(ScreenshotWorkerService::class.java)
-                .capture(pythonPath, script.absolutePath, projectDir, outputPath, configJson, method)
-            if (!result.ok) {
-                error.append(result.error)
-                return null
+            captureScreenshotToNewFile(outputPath) { stagedFile ->
+                val result = project.getService(ScreenshotWorkerService::class.java)
+                    .capture(pythonPath, script.absolutePath, projectDir, stagedFile, configJson, method)
+                if (!result.ok) error.append(result.error)
+                result.ok
             }
-            if (!Files.isRegularFile(outputPath)) {
-                error.append("file not created")
-                return null
-            }
-            outputPath
         } catch (e: Exception) {
             LOG.warn("capture failed", e)
             error.append(e.message ?: e.javaClass.simpleName)

@@ -1,8 +1,11 @@
 package com.alicejump.okscripttoolkit.core
 
 import com.alicejump.okscripttoolkit.TestTmp
+import com.alicejump.okscripttoolkit.TestFileLinks
 import java.awt.image.BufferedImage
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
 import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -43,6 +46,97 @@ class CocoAnnotationDataTest {
             assertEquals(standard, reserved.readText())
             assertEquals(before, CocoAnnotationData.serializeCoco(data.data))
         }
+    }
+
+    @Test
+    fun `imports recheck target COCO reservations without reloading the current service`() {
+        for (loadBoxes in listOf(false, true)) {
+            val root = TestTmp.create("ok-coco-import-new-reservation")
+            val directory = root.resolve("ok_templates").apply { mkdirs() }
+            val incoming = root.resolve("incoming.png")
+            assertTrue(ImageIO.write(BufferedImage(100, 80, BufferedImage.TYPE_INT_RGB), "png", incoming))
+            val data = source(root, boxes = loadBoxes)
+            val other = source(root, boxes = false)
+            val before = CocoAnnotationData.serializeCoco(data.data)
+            val revision = data.revision
+            var registered = false
+            var registeredText: String? = null
+            // importImages has already read occupied names when it checks this source.
+            val racedInput = object : File(incoming.absolutePath) {
+                override fun exists(): Boolean {
+                    if (!registered) {
+                        registered = true
+                        assertTrue(other.saveAnnotationEdits(listOf(CocoAnnotationEdit(
+                            "1.png", 100 to 80, listOf("reserved" to intArrayOf(1, 2, 3, 4)),
+                        ))))
+                        registeredText = other.annotationFile!!.toFile().readText()
+                    }
+                    return super.exists()
+                }
+            }
+            assertEquals(1, data.importImages(listOf(racedInput), directory))
+            assertTrue(registered)
+            assertFalse(directory.resolve("1.png").exists())
+            assertTrue(directory.resolve("2.png").readBytes().contentEquals(incoming.readBytes()))
+            assertEquals(registeredText, directory.resolve("coco_annotations.json").readText())
+            assertEquals(before, CocoAnnotationData.serializeCoco(data.data))
+            assertEquals(revision, data.revision)
+            assertFalse(directory.resolve("boxes.json").exists())
+            assertTrue(directory.listFiles().orEmpty().none { it.name.startsWith(".ok-import-") })
+        }
+    }
+
+    @Test
+    fun `explicit image name lookup uses its directory and keeps memory reservations`() {
+        val root = TestTmp.create("ok-coco-explicit-name")
+        val data = source(root, boxes = false)
+        data.addImageEntry("3.png", 100, 80)
+        val before = CocoAnnotationData.serializeCoco(data.data)
+        val directory = root.resolve("capture-target").apply { mkdirs() }
+        directory.resolve("1.png").mkdir()
+        val text = """{"images":[{"id":1,"file_name":"2.png","width":100,"height":80}],"annotations":[],"categories":[]}"""
+        val reserved = directory.resolve("coco_annotations.json").apply { writeText(text) }
+
+        assertEquals("4", data.nextImageName(directory.toPath()))
+        assertEquals("1", data.nextImageName())
+        assertEquals(before, CocoAnnotationData.serializeCoco(data.data))
+        assertNull(data.revision)
+        assertEquals(text, reserved.readText())
+        assertFalse(root.resolve("ok_templates/coco_annotations.json").exists())
+    }
+
+    @Test
+    fun `imports stay on the reserved physical directory when its alias changes during copying`() {
+        val root = TestTmp.create("ok-coco-import-alias")
+        val original = root.resolve("original-target").apply { mkdirs() }
+        val other = root.resolve("other-target").apply { mkdirs() }
+        val alias = root.resolve("ok_templates")
+        TestFileLinks.createSymbolicLink(alias.toPath(), original.toPath())
+        val incoming = root.resolve("incoming.png")
+        assertTrue(ImageIO.write(BufferedImage(100, 80, BufferedImage.TYPE_INT_RGB), "png", incoming))
+        val data = source(root, boxes = false)
+        var switched = false
+        val racedInput = object : File(incoming.absolutePath) {
+            override fun toPath(): Path {
+                // Files.copy asks for this path after the output reservation and staging exist.
+                if (!switched) {
+                    switched = true
+                    Files.delete(alias.toPath())
+                    TestFileLinks.createSymbolicLink(alias.toPath(), other.toPath())
+                }
+                return super.toPath()
+            }
+        }
+        TemplateExportLocks.withResources(other.toPath()) {
+            assertEquals(1, data.importImages(listOf(racedInput), alias))
+            assertTrue(switched)
+            assertTrue(original.resolve("1.png").readBytes().contentEquals(incoming.readBytes()))
+            assertEquals(emptyList(), other.listFiles().orEmpty().toList())
+        }
+        assertEquals(other.toPath().toRealPath(), alias.toPath().toRealPath())
+        assertEquals(listOf("1.png"), original.listFiles().orEmpty().map { it.name })
+        assertTrue(data.data.images.isEmpty())
+        assertNull(data.revision)
     }
 
     @Test

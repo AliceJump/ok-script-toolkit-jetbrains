@@ -13,6 +13,8 @@ import java.io.File
 import java.util.Locale
 import java.nio.charset.CharacterCodingException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.Paths
 
@@ -93,16 +95,22 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             }
             val snapshot = source.snapshot
             val requireSourceUnchanged = sourceSnapshotGuard(source)
+            var renderedSourceHashes: Map<String, String>? = null
             try {
                 SplitTemplateExport.export(
                     snapshot.data, source.physicalDirectory, Paths.get(targetFolder), snapshot.revision,
                     enumFile?.let(Paths::get),
                     { staged, labels -> generateLabelEnum(staged.toString(), labels, enumFile!!, enumClassName) },
                     expectedEnumRevision = expectedEnumRevision,
-                    beforeCommit = { beforeCommit(); requireSourceUnchanged() },
+                    beforeCommit = {
+                        beforeCommit()
+                        requireSourceUnchanged()
+                        requireSourceImagesUnchanged(source, checkNotNull(renderedSourceHashes))
+                    },
                     reservation = reservation,
                     onProgress = onProgress,
                     renderer = TemplateRenderer { request ->
+                        renderedSourceHashes = request.sourceHashes.toMap()
                         source.renderer.render(request).also { requireSourceUnchanged() }
                     },
                 )
@@ -114,7 +122,8 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             return
         }
 
-        TemplateExportLocks.withResources(Paths.get(targetFolder), enumFile?.let(Paths::get), reservation = reservation) {
+        TemplateExportLocks.withResources(Paths.get(targetFolder), enumFile?.let(Paths::get),
+            additionalResources = listOf(Paths.get(targetFolder, "images")), reservation = reservation) {
             val enumTarget = enumFile?.let(Paths::get)
             val originalEnumRevision = enumTarget?.let { expectedEnumRevision ?: readTemplateFileRevision(it) }
             if (enumTarget != null && originalEnumRevision != null) requireEnumRevision(enumTarget, originalEnumRevision)
@@ -262,6 +271,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         }
         beforeCommit()
         requireSourceUnchanged()
+        requireSourceImagesUnchanged(source, sourceHashes)
         check(resolveTemplatePhysicalPath(requestedTarget) == targetDir && resolveTemplatePhysicalPath(requestedImages) == physicalImages) {
             OkScriptToolkitBundle.message("templateAsset.exportOptionsChanged")
         }
@@ -333,14 +343,26 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         catch (error: Exception) { preserveStaging = true; throw error }
         } finally {
             protectedEnum?.let(::discardPreparedTemplateFile)
-            nativeWorkspace?.toFile()?.deleteRecursively()
+            cleanupExportDirectory(nativeWorkspace)
             // 回滚不完整时保留备份以便人工恢复；清理失败不改变已完成的提交结果。
             if (!preserveStaging) {
-                stagingRoot.toFile().deleteRecursively()
-                enumStagingRoot?.toFile()?.deleteRecursively()
-                enumWorkspace?.toFile()?.deleteRecursively()
+                cleanupExportDirectory(stagingRoot)
+                cleanupExportDirectory(enumStagingRoot)
+                cleanupExportDirectory(enumWorkspace)
             }
         }
+    }
+
+    /** A moved images entry can be a link to shared data outside this private workspace. */
+    private fun cleanupExportDirectory(directory: Path?) {
+        if (directory == null) return
+        fun remove(entry: Path) {
+            if (Files.isDirectory(entry, NOFOLLOW_LINKS) && !templateDirectoryIsLink(entry)) {
+                Files.newDirectoryStream(entry).use { children -> children.forEach(::remove) }
+            }
+            Files.deleteIfExists(entry)
+        }
+        runCatching { remove(directory) }.onFailure { LOG.warn("Failed to clean template export staging: $directory", it) }
     }
 
     private data class ExportSource(
@@ -384,12 +406,28 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
                 resolveTemplatePhysicalPath(captured.directory) != captured.physicalDirectory) throw changed()
             synchronized(this) {
                 // A shared service can load another project while this export owns its frozen source.
-                if (annotationFile?.let(::resolveTemplatePhysicalPath) == physicalSource) {
+                if (annotationFile?.let(::resolveTemplatePhysicalPath) == physicalSource &&
+                    templateFolder?.let(::resolveTemplatePhysicalPath) == captured.physicalDirectory) {
                     val current = annotationSnapshot()
                     if (current.revision != expected.revision || serializeCoco(current.data) != expectedData) throw changed()
                 }
             }
             requireTemplateFileRevision(physicalSource, source.revision, changed)
+        }
+    }
+
+    /** Check the exact image bytes accepted by the renderer after the final user callback. */
+    private fun requireSourceImagesUnchanged(source: ExportSource, hashes: Map<String, String>) {
+        val changed = { IllegalStateException(OkScriptToolkitBundle.message("templateAsset.exportSourceChanged")) }
+        for (image in source.snapshot.data.images) {
+            val expected = hashes[image.id.toString()] ?: continue
+            val physical = resolveTemplatePhysicalPath(source.physicalDirectory.resolve(image.fileName))
+            if (!physical.startsWith(source.physicalDirectory)) throw changed()
+            val actual = try { readTemplateFileRevision(physical) }
+            catch (_: TemplateFileChangedDuringReadException) { throw changed() }
+            catch (_: TemplateFileNotRegularException) { throw changed() }
+            catch (_: NoSuchFileException) { throw changed() }
+            if (actual !is TemplateFileRevision.Present || actual.sha256 != expected) throw changed()
         }
     }
 

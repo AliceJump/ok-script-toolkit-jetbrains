@@ -54,6 +54,7 @@ internal class ScreenshotWorker(
     private fun request(payload: Map<String, Any?>): Reply {
         check(!disposed) { "Screenshot worker disposed" }
         idle?.cancel(false)
+        var inFlight: Session? = null
         try {
             repeat(2) {
                 val current = session ?: start().also {
@@ -63,20 +64,21 @@ internal class ScreenshotWorker(
                         error("Screenshot worker disposed")
                     }
                 }
+                inFlight = current
                 val id = ++nextId
                 val request = json.writeValueAsString(payload + mapOf("id" to id, "project_dir" to projectDir))
                 current.process.outputStream.write((request + "\n").toByteArray(Charsets.UTF_8))
                 current.process.outputStream.flush()
                 val reply = current.replies.poll(timeoutMs, TimeUnit.MILLISECONDS)
                 if (reply == null) {
-                    stop()
+                    stop(current)
                     return Reply(id, false, "Screenshot worker timed out")
                 }
                 if (reply.restart) {
-                    stop()
+                    stop(current)
                 } else {
-                    if (reply.id != id) {
-                        stop()
+                    if (reply.id != id || disposed) {
+                        stop(current)
                         return Reply(id, false, reply.error.ifBlank { "Screenshot worker exited" })
                     }
                     return reply
@@ -84,7 +86,7 @@ internal class ScreenshotWorker(
             }
             return Reply(nextId, false, "Screenshot sources changed repeatedly")
         } catch (e: Exception) {
-            stop()
+            stop(inFlight ?: session)
             if (e is InterruptedException) Thread.currentThread().interrupt()
             throw e
         } finally {
@@ -140,9 +142,28 @@ internal class ScreenshotWorker(
         return Session(process, replies)
     }
 
-    private fun stop() {
+    private fun stop(current: Session? = session) {
         idle?.cancel(false)
-        session?.process?.destroyForcibly()
-        session = null
+        if (session === current) session = null
+        val process = current?.process ?: return
+        process.destroyForcibly()
+        // request/idle run in the background. dispose remains non-blocking, and request retains
+        // its own session so it can await exit even after dispose cleared the shared reference.
+        // A caller may delete capture staging as soon as this request completes.
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        var interrupted = false
+        try {
+            while (process.isAlive) {
+                val remaining = deadline - System.nanoTime()
+                check(remaining > 0) { "Screenshot worker did not exit after termination" }
+                try {
+                    check(process.waitFor(remaining, TimeUnit.NANOSECONDS)) { "Screenshot worker did not exit after termination" }
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
     }
 }

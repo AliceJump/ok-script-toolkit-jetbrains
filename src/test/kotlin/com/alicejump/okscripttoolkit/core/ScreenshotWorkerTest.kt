@@ -1,9 +1,17 @@
 package com.alicejump.okscripttoolkit.core
 
+import com.alicejump.okscripttoolkit.TestTmp
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
 import java.net.URI
+import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.Paths
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
@@ -11,6 +19,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.test.assertSame
+import kotlin.test.assertNull
 
 class ScreenshotWorkerTest {
     private fun child(mode: String): Process {
@@ -131,6 +140,79 @@ class ScreenshotWorkerTest {
             worker.dispose()
             background.join(2000)
         }
+    }
+
+    @Test
+    fun `cancel or timeout waits for worker exit before capture staging is removed`() {
+        for (cancel in listOf(true, false)) {
+            val directory = TestTmp.create("ok-screenshot-worker-exit").toPath()
+            val output = directory.resolve("shot.png")
+            val process = DelayedExitProcess()
+            val worker = ScreenshotWorker("unused", "unused", "", {},
+                timeoutMs = if (cancel) 10_000 else 100, launch = { process })
+            val stagedPath = AtomicReference<Path>()
+            val failure = AtomicReference<Throwable>()
+            val done = CountDownLatch(1)
+            val background = Thread {
+                try {
+                    assertNull(captureScreenshotToNewFile(output) { staged ->
+                        stagedPath.set(staged)
+                        Files.writeString(staged, "partial worker file")
+                        worker.capture(staged, null, "auto").ok
+                    })
+                } catch (error: Throwable) {
+                    failure.set(error)
+                } finally {
+                    done.countDown()
+                }
+            }.apply { start() }
+            try {
+                assertTrue(process.requestWritten.await(5, TimeUnit.SECONDS))
+                if (cancel) worker.dispose()
+                assertTrue(process.killRequested.await(5, TimeUnit.SECONDS))
+                assertFalse(done.await(100, TimeUnit.MILLISECONDS))
+                assertTrue(Files.isRegularFile(stagedPath.get()))
+                process.finishExit()
+                assertTrue(done.await(2, TimeUnit.SECONDS))
+                failure.get()?.let { throw AssertionError("Capture failed", it) }
+                assertFalse(Files.exists(output))
+                Files.list(directory).use { assertEquals(0L, it.count()) }
+            } finally {
+                process.finishExit()
+                worker.dispose()
+                background.join(2000)
+            }
+        }
+    }
+}
+
+/** Model the OS interval between requesting forced termination and releasing file handles. */
+private class DelayedExitProcess : Process() {
+    val requestWritten = CountDownLatch(1)
+    val killRequested = CountDownLatch(1)
+    private val exited = CountDownLatch(1)
+    private val stdout = PipedInputStream()
+    private val stdoutWriter = PipedOutputStream(stdout)
+    private val stdin = object : ByteArrayOutputStream() {
+        override fun flush() { requestWritten.countDown() }
+    }
+
+    override fun getOutputStream() = stdin
+    override fun getInputStream() = stdout
+    override fun getErrorStream() = ByteArrayInputStream(byteArrayOf())
+    override fun isAlive() = exited.count != 0L
+    override fun destroy() { killRequested.countDown() }
+    override fun destroyForcibly(): Process { destroy(); return this }
+    override fun waitFor(): Int { exited.await(); return 1 }
+    override fun waitFor(timeout: Long, unit: TimeUnit) = exited.await(timeout, unit)
+    override fun exitValue(): Int {
+        check(!isAlive()) { "Process has not exited" }
+        return 1
+    }
+
+    fun finishExit() {
+        stdoutWriter.close()
+        exited.countDown()
     }
 }
 

@@ -13,11 +13,11 @@ import com.alicejump.okscripttoolkit.core.ResourceAuthoring
 import com.alicejump.okscripttoolkit.core.ScreenshotCapture
 import com.alicejump.okscripttoolkit.core.TemplateAssetDataService
 import com.alicejump.okscripttoolkit.core.TemplateEnumRevisionChangedException
-import com.alicejump.okscripttoolkit.core.TemplateExportLocks
 import com.alicejump.okscripttoolkit.core.TemplateExportReservation
 import com.alicejump.okscripttoolkit.core.TemplateExportRolledBackException
 import com.alicejump.okscripttoolkit.core.TemplateImage
 import com.alicejump.okscripttoolkit.core.TemplatePublishPolicy
+import com.alicejump.okscripttoolkit.core.captureNextNumberedScreenshot
 import com.alicejump.okscripttoolkit.core.deleteAnnotationImage
 import com.alicejump.okscripttoolkit.settings.OkScriptToolkitSettings
 import com.intellij.notification.NotificationGroupManager
@@ -44,7 +44,6 @@ import com.intellij.ui.content.ContentFactory
 import java.awt.BorderLayout
 import java.awt.datatransfer.DataFlavor
 import java.io.File
-import java.nio.file.Files
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -501,10 +500,11 @@ internal class PublishingAnnotationManagerPanel(private val project: Project) : 
         val outputDirectory = root.resolve(directory)
         val method = HardForegroundToggle.methodOverride(hardForeground)
         CompletableFuture.supplyAsync {
-            data.load(root.toString(), directory)
-            val output = outputDirectory.resolve(data.nextImageName() + ".png")
-            TemplateExportLocks.withResources(output) {
-                Files.createDirectories(outputDirectory)
+            captureNextNumberedScreenshot(
+                outputDirectory,
+                { physicalDirectory -> data.nextImageName(physicalDirectory) },
+                { disposed || project.isDisposed },
+            ) { output ->
                 ScreenshotCapture(project).captureInteractive(output, method) { }
             }
         }.whenComplete { result, error -> SwingUtilities.invokeLater {
