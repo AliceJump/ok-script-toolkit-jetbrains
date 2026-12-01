@@ -11,6 +11,7 @@ import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import java.io.File
 import java.util.Locale
+import java.nio.charset.CharacterCodingException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
@@ -152,7 +153,10 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             }) { OkScriptToolkitBundle.message("templateAsset.splitSourceOverlap") }
         }
         requireSourceFilesPreserved()
-        val previousCoco = if (Files.isRegularFile(cocoTarget)) Files.readString(cocoTarget) else null
+        val previousCoco = if (Files.isRegularFile(cocoTarget)) {
+            try { Files.readString(cocoTarget) }
+            catch (_: CharacterCodingException) { null }
+        } else null
 
         // 图片与 COCO 写进目标目录内；枚举稍后在其目标目录所在卷单独暂存。
         Files.createDirectories(targetDir)

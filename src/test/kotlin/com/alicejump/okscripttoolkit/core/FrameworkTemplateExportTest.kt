@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.intellij.openapi.project.Project
 import java.awt.image.BufferedImage
 import java.lang.reflect.Proxy
+import java.nio.charset.CharacterCodingException
 import java.nio.file.Files
 import java.nio.file.Path
 import javax.imageio.ImageIO
@@ -14,6 +15,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class FrameworkTemplateExportTest {
@@ -151,6 +153,31 @@ class FrameworkTemplateExportTest {
         assertTrue(output.data.images.isEmpty())
         assertTrue(output.data.annotations.isEmpty())
         assertTrue(Files.list(f.assets.resolve("images")).use { it.findAny().isEmpty })
+        assertNoTemplateStaging(f.root)
+    }
+
+    @Test
+    fun `Packed rebuilds historical COCO truncated inside a UTF8 character`() {
+        val f = fixture()
+        val sourceCoco = Files.readAllBytes(f.source.resolve("coco_annotations.json"))
+        val sourceImage = Files.readAllBytes(f.source.resolve("original.png"))
+        val historical = f.assets.resolve("coco_annotations.json")
+        Files.write(historical, "{\"note\":\"中".toByteArray(Charsets.UTF_8).dropLast(1).toByteArray())
+        assertFailsWith<CharacterCodingException> { Files.readString(historical) }
+        var rendered = false
+        f.service.templateRenderer = TemplateRenderer { request ->
+            rendered = true
+            assertNull(request.previousCoco)
+            TestTemplateRenderer.render(request)
+        }
+        f.service.saveToAssets(f.assets.toString(), false, null, TemplateExportFormat.PACKED) { _, _ -> }
+        assertTrue(rendered)
+        val published = parseCocoText(Files.readString(historical), allowSharedImageFiles = true)
+        assertTrue(published.errors.isEmpty())
+        assertEquals(listOf(9), published.data.annotations.map { it.id })
+        assertContentEquals(sourceImage, Files.readAllBytes(f.assets.resolve("images/0.png")))
+        assertContentEquals(sourceImage, Files.readAllBytes(f.source.resolve("original.png")))
+        assertContentEquals(sourceCoco, Files.readAllBytes(f.source.resolve("coco_annotations.json")))
         assertNoTemplateStaging(f.root)
     }
 
