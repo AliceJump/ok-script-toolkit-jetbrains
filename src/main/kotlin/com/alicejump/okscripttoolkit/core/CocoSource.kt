@@ -12,7 +12,7 @@ private val JSON = com.fasterxml.jackson.databind.ObjectMapper()
 data class CocoReadResult(val data: CocoData = CocoData(), val errors: List<String> = emptyList(), val legacy: Boolean = false)
 
 /** 解析失败的原文件不允许被空数据覆盖；名称规则留给具体资源入口。 */
-fun parseCocoText(text: String): CocoReadResult {
+fun parseCocoText(text: String, allowSharedImageFiles: Boolean = false): CocoReadResult {
     val root = runCatching { JSON.readTree(text) }.getOrNull() ?: return CocoReadResult(errors = listOf("json"))
     val errors = mutableListOf<String>()
     if (!root.isObject) return CocoReadResult(errors = listOf("root"))
@@ -25,7 +25,8 @@ fun parseCocoText(text: String): CocoReadResult {
     for ((index, image) in root.path("images").withIndex()) {
         if (!image.isObject || !image.path("id").isIntegralNumber || !image.path("id").canConvertToInt() ||
             !imageIds.add(image.path("id").asInt()) || !image.path("file_name").isTextual ||
-            image.path("file_name").asText().isBlank() || !files.add(image.path("file_name").asText().lowercase()) ||
+            image.path("file_name").asText().isBlank() ||
+            (!allowSharedImageFiles && !files.add(image.path("file_name").asText().lowercase())) ||
             listOf("width", "height").any { !image.path(it).isIntegralNumber || !image.path(it).canConvertToInt() || image.path(it).asInt() < 0 }) {
             errors += "images:$index"
         }

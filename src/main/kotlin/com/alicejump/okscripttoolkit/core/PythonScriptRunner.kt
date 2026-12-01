@@ -52,6 +52,7 @@ class PythonScriptRunner(private val project: Project) {
         workingDir: File,
         timeoutMs: Long = 15000,
         env: Map<String, String> = emptyMap(),
+        checkCancelled: () -> Unit = {},
     ): ScriptProcessOutput {
         val command = mutableListOf(pythonPath, scriptPath)
         command.addAll(args)
@@ -85,7 +86,17 @@ class PythonScriptRunner(private val project: Project) {
             }
         }.apply { isDaemon = true; start() }
 
-        val completed = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+        val completed = try {
+            waitForScriptProcess(timeoutMs, checkCancelled) { remaining ->
+                process.waitFor(remaining, TimeUnit.NANOSECONDS)
+            }
+        } catch (cancelled: Throwable) {
+            process.destroyForcibly()
+            process.waitFor(5, TimeUnit.SECONDS)
+            stdoutThread.join(2000)
+            stderrThread.join(2000)
+            throw cancelled
+        }
         val isTimeout = !completed
         if (isTimeout) {
             process.destroyForcibly()
@@ -129,6 +140,22 @@ class PythonScriptRunner(private val project: Project) {
     }
 }
 
+/** Cancellation polling must not extend a caller's process deadline. */
+internal fun waitForScriptProcess(
+    timeoutMs: Long,
+    checkCancelled: () -> Unit,
+    nanoTime: () -> Long = System::nanoTime,
+    waitFor: (Long) -> Boolean,
+): Boolean {
+    val deadline = nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    while (true) {
+        checkCancelled()
+        val remaining = deadline - nanoTime()
+        if (remaining <= 0) return false
+        if (waitFor(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(100)))) return true
+    }
+}
+
 /**
  * Python 打包脚本的目录定位：从插件 JAR 解压到按内容区分的临时目录。
  * 打包脚本全集见 [BUNDLED_SCRIPTS]（与 VSCode 版 python/ 目录一致）。
@@ -160,6 +187,7 @@ object PythonScriptLocator {
         "connect_game.py",
         "overlay_host.py",
         "global_hotkey.py",
+        "export_templates.py",
     )
 
     private data class BundledResources(val scripts: Map<String, ByteArray>, val digest: String)

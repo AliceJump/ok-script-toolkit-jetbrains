@@ -62,7 +62,7 @@ class SplitTemplateExportTest {
         val f = fixture()
         val enumFile = f.assets.resolve("Labels.py")
         val writeEnum: (Path, List<String>) -> Unit = { file, _ -> Files.writeString(file, "generated enum"); Unit }
-        SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum)
+        SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum, renderer = TestTemplateRenderer)
         val output = f.assets.resolve("templates")
         val oldCrop = Files.list(output).use { it.toList().single() }
         val oldBytes = Files.readAllBytes(oldCrop)
@@ -75,7 +75,7 @@ class SplitTemplateExportTest {
             permissive.flush()
             Files.write(source, bytes)
             val error = assertFailsWith<IllegalArgumentException>(case) {
-                SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum)
+                SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum, renderer = TestTemplateRenderer)
             }
             assertTrue(error.message.orEmpty().contains("Corrupt JPEG data:"), "keep the concrete JPEG diagnostic visible: $case")
             assertContentEquals(oldBytes, Files.readAllBytes(oldCrop), case)
@@ -88,7 +88,7 @@ class SplitTemplateExportTest {
         try {
             for ((case, bytes) in TestJpegImages.accepted(valid)) {
                 Files.write(source, bytes)
-                SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum)
+                SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum, renderer = TestTemplateRenderer)
                 val crop = assertNotNull(ImageIO.read(output.resolve("保存_1920x1080_按钮_64x48_2_3.png").toFile()))
                 try {
                     assertEquals(4 to 2, crop.width to crop.height, case)
@@ -159,7 +159,7 @@ class SplitTemplateExportTest {
             Files.write(f.source.resolve("source.png"), samplePng(sample.color, sample.depth, sample.pixels, sample.transparent, sample.palette))
             f.data.categories[0] = CocoCategory(1, sample.name)
             f.data.annotations[0] = CocoAnnotation(1, 1, 1, intArrayOf(0, 0, sample.pixels.size, 1), sample.pixels.size)
-            SplitTemplateExport.export(f.data, f.source, f.assets)
+            SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
             val output = f.assets.resolve("templates/${sample.name}_${sample.pixels.size}x1_0_0.png")
             val crop = ImageIO.read(output.toFile())
             assertEquals(sample.expected, (0 until crop.width).map { crop.getRGB(it, 0) and 0xffffff }, sample.name)
@@ -191,7 +191,7 @@ class SplitTemplateExportTest {
             val error = assertFailsWith<IllegalArgumentException>(fault) {
                 SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enum,
                     writeEnum = { _, _ -> enumWritten = true }, expectedEnumRevision = readTemplateFileRevision(enum),
-                    beforeCommit = { committing = true })
+                    beforeCommit = { committing = true }, renderer = TestTemplateRenderer)
             }
             assertTrue(error.message.orEmpty().contains("source.png"), fault)
             assertFalse(enumWritten, fault)
@@ -201,7 +201,7 @@ class SplitTemplateExportTest {
             assertEquals(listOf(old), Files.list(output).use { it.toList() }, fault)
             assertContentEquals(damaged, Files.readAllBytes(source), fault)
             Files.write(source, valid)
-            SplitTemplateExport.export(f.data, f.source, f.assets)
+            SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
             assertFalse(Files.exists(old), "a rejected source releases the publication lock")
         }
     }
@@ -213,7 +213,7 @@ class SplitTemplateExportTest {
         Files.createDirectories(f.assets.resolve("images"))
         Files.writeString(f.assets.resolve("coco_annotations.json"), "old packed source")
         Files.writeString(f.assets.resolve("images/1.png"), "old atlas")
-        SplitTemplateExport.export(f.data, f.source, f.assets)
+        SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
         val png = f.assets.resolve("templates/保存_1920x1080_按钮_12x10_2_3.png")
         assertTrue(Files.isRegularFile(png))
         val crop = ImageIO.read(png.toFile())
@@ -230,7 +230,7 @@ class SplitTemplateExportTest {
         val f = fixture()
         f.data.annotations[0] = CocoAnnotation(1, 1, 1, intArrayOf(3, 4, 3, 3), 9)
         val source = """{"annotations":[{"id":1,"image_id":1,"category_id":1,"bbox":[2.5,3.5,2.5,2.5]}]}"""
-        SplitTemplateExport.export(f.data, f.source, f.assets, source)
+        SplitTemplateExport.export(f.data, f.source, f.assets, source, renderer = TestTemplateRenderer)
         val crop = ImageIO.read(f.assets.resolve("templates/保存_1920x1080_按钮_12x10_2_4.png").toFile())
         assertEquals(3 to 2, crop.width to crop.height)
     }
@@ -240,7 +240,7 @@ class SplitTemplateExportTest {
         val f = fixture()
         f.data.categories[0] = CocoCategory(1, "box_area")
         f.data.annotations += f.data.annotations.first().copy(id = 2)
-        SplitTemplateExport.export(f.data, f.source, f.assets)
+        SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
         val files = Files.list(f.assets.resolve("templates")).use { it.toList() }
         assertEquals(1, files.size)
         val crop = ImageIO.read(files.single().toFile())
@@ -264,7 +264,7 @@ class SplitTemplateExportTest {
                     f.data.annotations += f.data.annotations.first().copy(id = 2, categoryId = 2)
                 }
             }
-            assertFailsWith<IllegalArgumentException>(fault) { SplitTemplateExport.export(f.data, f.source, f.assets) }
+            assertFailsWith<IllegalArgumentException>(fault) { SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer) }
             assertEquals("old contents", Files.readString(old), fault)
             assertEquals(1L, Files.list(output).use { it.count() }, fault)
         }
@@ -278,10 +278,10 @@ class SplitTemplateExportTest {
         Files.writeString(output.resolve("notes/keep.txt"), "keep")
         Files.writeString(output.resolve("old_12x10_0_0.png"), "old")
         val unknown = Files.writeString(output.resolve("README.txt"), "do not delete")
-        assertFailsWith<IllegalArgumentException> { SplitTemplateExport.export(f.data, f.source, f.assets) }
+        assertFailsWith<IllegalArgumentException> { SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer) }
         assertEquals("do not delete", Files.readString(unknown))
         Files.delete(unknown)
-        SplitTemplateExport.export(f.data, f.source, f.assets)
+        SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
         assertEquals("keep", Files.readString(output.resolve("notes/keep.txt")))
         assertFalse(Files.exists(output.resolve("old_12x10_0_0.png")))
     }
@@ -302,13 +302,13 @@ class SplitTemplateExportTest {
                             if (fault == "cancel") error("cancelled")
                             Files.createDirectory(enum)
                         }
-                    })
+                    }, renderer = TestTemplateRenderer)
             }
             assertEquals("old", Files.readString(old))
             assertEquals(listOf(old), Files.list(output).use { it.toList() })
             if (fault == "enum") assertTrue(Files.isDirectory(enum))
             else assertEquals("old enum", Files.readString(enum))
-            SplitTemplateExport.export(f.data, f.source, f.assets)
+            SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
             assertFalse(Files.exists(old), "failure and cancellation must release the publication lock")
         }
     }
@@ -325,7 +325,7 @@ class SplitTemplateExportTest {
                 SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enum, writeEnum = { file, _ ->
                     Files.writeString(file, "new generated enum")
                     if (fault == "removed") Files.delete(enum) else Files.writeString(enum, "external $fault enum")
-                })
+                }, renderer = TestTemplateRenderer)
             }
             assertEquals(OkScriptToolkitBundle.message("templateAsset.exportEnumChanged", enum), failure.message, fault)
             assertEquals("old crop", Files.readString(old), fault)
@@ -334,7 +334,7 @@ class SplitTemplateExportTest {
             else assertEquals("external $fault enum", Files.readString(enum))
             assertNoTemplateStaging(f.root)
             SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enum,
-                writeEnum = { file, _ -> Files.writeString(file, "recovered enum") })
+                writeEnum = { file, _ -> Files.writeString(file, "recovered enum") }, renderer = TestTemplateRenderer)
             assertEquals("recovered enum", Files.readString(enum), "failed validation must release every publication resource")
         }
     }
@@ -418,9 +418,10 @@ class SplitTemplateExportTest {
     @Test
     fun `hard link preflight failure preserves output and normal workspaces do not confuse the strict loader`() {
         val f = fixture()
-        SplitTemplateExport.export(f.data, f.source, f.assets)
+        SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
         val output = f.assets.resolve("templates")
         var sawStagingDirectory = false
+        var sawNativeOutput = false
         SplitTemplateExport.export(f.data, f.source, f.assets, onProgress = { _, _ ->
             val stages = Files.list(output).use { entries ->
                 entries.filter { it.fileName.toString().startsWith(".ok-toolkit-split-") }.toList()
@@ -428,11 +429,16 @@ class SplitTemplateExportTest {
             for (stage in stages) {
                 sawStagingDirectory = true
                 assertEquals(output.toRealPath(), stage.parent.toRealPath(), "backups must stay on the output filesystem, including mount points")
-                assertTrue(Files.isDirectory(stage.resolve("new")))
+                assertTrue(Files.isDirectory(stage.resolve("validation")))
+                if (Files.exists(stage.resolve("new"))) {
+                    assertTrue(Files.isDirectory(stage.resolve("new")))
+                    sawNativeOutput = true
+                }
                 assertEquals(setOf("保存_1920x1080_按钮"), RuntimeTemplateSources.loadSplit(output, f.root).keys)
             }
-        })
+        }, renderer = TestTemplateRenderer)
         assertTrue(sawStagingDirectory, "the strict loader must ignore the live staging child directory")
+        assertTrue(sawNativeOutput, "the strict loader must also ignore completed native output before commit")
         val original = Files.list(output).use { it.toList() }.single()
         val originalBytes = Files.readAllBytes(original)
         val error = assertFailsWith<IllegalStateException> {
@@ -609,7 +615,7 @@ class SplitTemplateExportTest {
     @Test
     fun `Split export exposes the exact captured recovery location in its top level failure message`() {
         val f = fixture()
-        SplitTemplateExport.export(f.data, f.source, f.assets)
+        SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
         val output = f.assets.resolve("templates")
         val crop = Files.list(output).use { it.toList().single() }
         val original = Files.readAllBytes(crop)
@@ -638,7 +644,7 @@ class SplitTemplateExportTest {
         val failure = assertFailsWith<IllegalStateException> {
             SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile,
                 writeEnum = { file, _ -> Files.writeString(file, "generated enum"); Unit },
-                expectedEnumRevision = readTemplateFileRevision(enumFile), fileOperations = operations)
+                expectedEnumRevision = readTemplateFileRevision(enumFile), fileOperations = operations, renderer = TestTemplateRenderer)
         }
         val captured = assertNotNull(quarantine, "the actual export must reach rollback's capture race")
         assertTrue(failure.cause === commitFailure)
@@ -658,7 +664,7 @@ class SplitTemplateExportTest {
             f.data.categories[0] = CocoCategory(1, "Foo")
             val enumFile = f.assets.resolve("Labels.py")
             val writeEnum: (Path, List<String>) -> Unit = { file, names -> Files.writeString(file, names.joinToString("\n")); Unit }
-            SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum)
+            SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum, renderer = TestTemplateRenderer)
             val output = f.assets.resolve("templates")
             val oldFile = output.resolve("Foo_12x10_2_3.png")
             val newFile = output.resolve("foo_12x10_2_3.png")
@@ -681,7 +687,7 @@ class SplitTemplateExportTest {
             )
             val publish = {
                 SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum,
-                    expectedEnumRevision = readTemplateFileRevision(enumFile), fileOperations = operations)
+                    expectedEnumRevision = readTemplateFileRevision(enumFile), fileOperations = operations, renderer = TestTemplateRenderer)
             }
             if (fail) assertTrue(assertFailsWith<TemplateExportRolledBackException>(block = publish).cause === commitFailure)
             else publish()
@@ -695,7 +701,7 @@ class SplitTemplateExportTest {
     @Test
     fun `failed Split export retains descriptor writes after quarantine inspection and restores old output`() {
         val f = fixture()
-        SplitTemplateExport.export(f.data, f.source, f.assets)
+        SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
         val output = f.assets.resolve("templates")
         val crop = Files.list(output).use { it.toList().single() }
         val original = Files.readAllBytes(crop)
@@ -727,7 +733,7 @@ class SplitTemplateExportTest {
             assertFailsWith<TemplateExportRolledBackException> {
                 SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile,
                     writeEnum = { file, _ -> Files.writeString(file, "generated enum"); Unit },
-                    expectedEnumRevision = readTemplateFileRevision(enumFile), fileOperations = operations)
+                    expectedEnumRevision = readTemplateFileRevision(enumFile), fileOperations = operations, renderer = TestTemplateRenderer)
             }
         } finally { writer?.close() }
         assertTrue(wroteLate)
@@ -745,7 +751,7 @@ class SplitTemplateExportTest {
         val f = fixture()
         val enumFile = f.root.resolve("Labels.py")
         val writeEnum: (Path, List<String>) -> Unit = { file, names -> Files.writeString(file, names.joinToString("\n")); Unit }
-        SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum)
+        SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enumFile, writeEnum = writeEnum, renderer = TestTemplateRenderer)
         val output = f.assets.resolve("templates")
         val oldCrop = Files.list(output).use { it.toList().single() }
         val original = Files.readAllBytes(oldCrop)
@@ -763,7 +769,7 @@ class SplitTemplateExportTest {
                     assertContentEquals(original, Files.readAllBytes(oldCrop))
                     assertContentEquals(originalEnum, Files.readAllBytes(enumFile))
                     throw rejected
-                })
+                }, renderer = TestTemplateRenderer)
         } === rejected)
         assertEquals(1, callbacks)
         assertEquals(listOf(oldCrop), Files.list(output).use { it.toList() })
@@ -860,7 +866,7 @@ class SplitTemplateExportTest {
     @Test
     fun `late enum installation failure rolls back installed crops stale removals and the original enum`() {
         val f = fixture()
-        SplitTemplateExport.export(f.data, f.source, f.assets)
+        SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
         val output = f.assets.resolve("templates")
         val crop = output.resolve("保存_1920x1080_按钮_12x10_2_3.png")
         val originalCrop = Files.readAllBytes(crop)
@@ -883,7 +889,7 @@ class SplitTemplateExportTest {
                         throw rejected
                     }
                     commitTemplateFile(move, workspace)
-                }))
+                }), renderer = TestTemplateRenderer)
         }
         assertTrue(reachedCommit)
         assertTrue(failure.cause === rejected)
@@ -903,7 +909,7 @@ class SplitTemplateExportTest {
         val enumFile = f.root.resolve("Labels.py")
         val reservation = TemplateExportLocks.reserve(f.assets, enumFile, listOf(f.assets.resolve("templates")))
         val project = Proxy.newProxyInstance(Project::class.java.classLoader, arrayOf(Project::class.java)) { _, _, _ -> null } as Project
-        val service = TemplateAssetDataService(project).also { it.load(f.root.toString(), "ok_templates") }
+        val service = TemplateAssetDataService(project).also { it.templateRenderer = TestTemplateRenderer }.also { it.load(f.root.toString(), "ok_templates") }
         try {
             for (format in TemplateExportFormat.entries) {
                 val busy = assertFailsWith<IllegalStateException> {
@@ -941,7 +947,7 @@ class SplitTemplateExportTest {
                         val busy = assertFailsWith<IllegalStateException> { TemplateExportLocks.reserve(f.assets) }
                         assertEquals(OkScriptToolkitBundle.message("templateAsset.exportBusy", resolveTemplatePhysicalPath(f.assets)), busy.message)
                         throw rejected
-                    })
+                    }, renderer = TestTemplateRenderer)
             }.exceptionOrNull()
         }.get(10, TimeUnit.SECONDS)
         assertTrue(result === rejected)
@@ -964,15 +970,15 @@ class SplitTemplateExportTest {
                     entered.countDown()
                     check(resume.await(10, TimeUnit.SECONDS))
                 }
-            })
+            }, renderer = TestTemplateRenderer)
         }
         try {
             assertTrue(entered.await(10, TimeUnit.SECONDS))
             assertFailsWith<IllegalStateException> {
-                SplitTemplateExport.export(f.data, f.source, f.assets.resolve("../assets"))
+                SplitTemplateExport.export(f.data, f.source, f.assets.resolve("../assets"), renderer = TestTemplateRenderer)
             }
             val project = Proxy.newProxyInstance(Project::class.java.classLoader, arrayOf(Project::class.java)) { _, _, _ -> null } as Project
-            val service = TemplateAssetDataService(project).also { it.load(f.root.toString(), "ok_templates") }
+            val service = TemplateAssetDataService(project).also { it.templateRenderer = TestTemplateRenderer }.also { it.load(f.root.toString(), "ok_templates") }
             assertFailsWith<IllegalStateException> {
                 service.saveToAssets(f.assets.toString(), false, null) { _, _ -> }
             }
@@ -982,7 +988,7 @@ class SplitTemplateExportTest {
             resume.countDown()
             running.get(10, TimeUnit.SECONDS)
         }
-        SplitTemplateExport.export(f.data, f.source, f.assets)
+        SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
         assertFalse(Files.exists(old))
         assertEquals("old packed", Files.readString(packed))
     }
@@ -998,7 +1004,7 @@ class SplitTemplateExportTest {
             val otherTarget = f.root.resolve("other-assets")
             val separateEnum = f.root.resolve("separate/Other.py")
             val project = Proxy.newProxyInstance(Project::class.java.classLoader, arrayOf(Project::class.java)) { _, _, _ -> null } as Project
-            val service = TemplateAssetDataService(project).also { it.load(f.root.toString(), "ok_templates") }
+            val service = TemplateAssetDataService(project).also { it.templateRenderer = TestTemplateRenderer }.also { it.load(f.root.toString(), "ok_templates") }
             val entered = CountDownLatch(1)
             val resume = CountDownLatch(1)
             val progress: (Int, Int) -> Unit = { _, _ ->
@@ -1012,6 +1018,7 @@ class SplitTemplateExportTest {
                         TemplateExportFormat.SPLIT -> SplitTemplateExport.export(
                             f.data, f.source, f.assets, enumFile = sharedEnum,
                             writeEnum = { file, _ -> Files.writeString(file, "uncommitted enum") }, onProgress = progress,
+                            renderer = TestTemplateRenderer,
                         )
                         TemplateExportFormat.PACKED -> service.saveToAssets(f.assets.toString(), true, sharedEnum.toString(), format, progress)
                     }
@@ -1021,14 +1028,14 @@ class SplitTemplateExportTest {
                 assertTrue(entered.await(10, TimeUnit.SECONDS), "$format must acquire its resources before reporting progress")
                 assertFailsWith<IllegalStateException> {
                     SplitTemplateExport.export(f.data, f.source, otherTarget, enumFile = aliasedEnum,
-                        writeEnum = { _, _ -> throw AssertionError("a rejected export must not write") })
+                        writeEnum = { _, _ -> throw AssertionError("a rejected export must not write") }, renderer = TestTemplateRenderer)
                 }
                 assertFailsWith<IllegalStateException> {
                     service.saveToAssets(otherTarget.toString(), true, aliasedEnum.toString(), TemplateExportFormat.PACKED) { _, _ -> }
                 }
                 assertFalse(Files.exists(otherTarget), "shared-enum conflicts must be rejected before touching the other destination")
                 SplitTemplateExport.export(f.data, f.source, otherTarget, enumFile = separateEnum,
-                    writeEnum = { file, _ -> Files.writeString(file, "independent enum") })
+                    writeEnum = { file, _ -> Files.writeString(file, "independent enum") }, renderer = TestTemplateRenderer)
                 assertEquals("independent enum", Files.readString(separateEnum), "rejected groups must not keep the other destination locked")
                 assertEquals("old enum", Files.readString(sharedEnum))
             } finally {
@@ -1037,7 +1044,7 @@ class SplitTemplateExportTest {
             }
             assertEquals("old enum", Files.readString(sharedEnum))
             SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = aliasedEnum,
-                writeEnum = { file, _ -> Files.writeString(file, "recovered enum") })
+                writeEnum = { file, _ -> Files.writeString(file, "recovered enum") }, renderer = TestTemplateRenderer)
             assertEquals("recovered enum", Files.readString(sharedEnum), "$format failure must release both target and physical enum path")
         }
     }
@@ -1051,7 +1058,7 @@ class SplitTemplateExportTest {
             Files.writeString(nestedEnum, "old nested enum")
             val packedEnum = f.root.resolve("packed/Labels.py")
             val project = Proxy.newProxyInstance(Project::class.java.classLoader, arrayOf(Project::class.java)) { _, _, _ -> null } as Project
-            val service = TemplateAssetDataService(project).also { it.load(f.root.toString(), "ok_templates") }
+            val service = TemplateAssetDataService(project).also { it.templateRenderer = TestTemplateRenderer }.also { it.load(f.root.toString(), "ok_templates") }
             val entered = CountDownLatch(1)
             val resume = CountDownLatch(1)
             val progress: (Int, Int) -> Unit = { _, _ ->
@@ -1063,14 +1070,14 @@ class SplitTemplateExportTest {
                 runCatching {
                     if (parentFirst) service.saveToAssets(f.assets.toString(), true, packedEnum.toString(), TemplateExportFormat.PACKED, progress)
                     else SplitTemplateExport.export(f.data, f.source, customTarget, enumFile = nestedEnum,
-                        writeEnum = { _, _ -> error("the owner fails before generating its enum") }, onProgress = progress)
+                        writeEnum = { _, _ -> error("the owner fails before generating its enum") }, onProgress = progress, renderer = TestTemplateRenderer)
                 }.exceptionOrNull()
             }
             try {
                 assertTrue(entered.await(10, TimeUnit.SECONDS))
                 val busy = assertFailsWith<IllegalStateException> {
                     if (parentFirst) SplitTemplateExport.export(f.data, f.source, customTarget, enumFile = nestedEnum,
-                        writeEnum = { _, _ -> throw AssertionError("a rejected export must not write") })
+                        writeEnum = { _, _ -> throw AssertionError("a rejected export must not write") }, renderer = TestTemplateRenderer)
                     else service.saveToAssets(f.assets.toString(), true, packedEnum.toString(), TemplateExportFormat.PACKED) { _, _ -> }
                 }
                 val busyPath = if (parentFirst) nestedEnum.toRealPath() else f.assets.toRealPath()
@@ -1078,12 +1085,12 @@ class SplitTemplateExportTest {
                 val independentTarget = if (parentFirst) customTarget else f.root.resolve("assets2")
                 val independentEnum = if (parentFirst) f.root.resolve("independent/Labels.py") else packedEnum
                 SplitTemplateExport.export(f.data, f.source, independentTarget, enumFile = independentEnum,
-                    writeEnum = { file, _ -> Files.writeString(file, "independent enum") })
+                    writeEnum = { file, _ -> Files.writeString(file, "independent enum") }, renderer = TestTemplateRenderer)
                 assertEquals("independent enum", Files.readString(independentEnum), "rejected groups must not retain any target or enum lock")
                 val prefixTarget = f.root.resolve("assets2")
                 val prefixEnum = prefixTarget.resolve("Labels.py")
                 SplitTemplateExport.export(f.data, f.source, prefixTarget, enumFile = prefixEnum,
-                    writeEnum = { file, _ -> Files.writeString(file, "similar prefix enum") })
+                    writeEnum = { file, _ -> Files.writeString(file, "similar prefix enum") }, renderer = TestTemplateRenderer)
                 assertEquals("similar prefix enum", Files.readString(prefixEnum), "assets2 must not be treated as a child of assets")
                 assertEquals("old nested enum", Files.readString(nestedEnum))
             } finally {
@@ -1091,7 +1098,7 @@ class SplitTemplateExportTest {
                 assertEquals("injected ancestor export failure", running.get(10, TimeUnit.SECONDS)?.message)
             }
             SplitTemplateExport.export(f.data, f.source, customTarget, enumFile = nestedEnum,
-                writeEnum = { file, _ -> Files.writeString(file, "recovered nested enum") })
+                writeEnum = { file, _ -> Files.writeString(file, "recovered nested enum") }, renderer = TestTemplateRenderer)
             assertEquals("recovered nested enum", Files.readString(nestedEnum), "failure must release both ancestor and descendant resources")
             TemplateExportLocks.withResources(f.assets, packedEnum) { Unit }
         }
@@ -1148,21 +1155,21 @@ class SplitTemplateExportTest {
                     entered.countDown()
                     check(resume.await(10, TimeUnit.SECONDS))
                     error("injected aliased export failure")
-                })
+                }, renderer = TestTemplateRenderer)
             }.exceptionOrNull()
         }
         try {
             assertTrue(entered.await(10, TimeUnit.SECONDS))
-            assertFailsWith<IllegalStateException> { SplitTemplateExport.export(f.data, f.source, customAssets) }
+            assertFailsWith<IllegalStateException> { SplitTemplateExport.export(f.data, f.source, customAssets, renderer = TestTemplateRenderer) }
             val separateAssets = f.root.resolve("separate-assets")
-            SplitTemplateExport.export(f.data, f.source, separateAssets)
+            SplitTemplateExport.export(f.data, f.source, separateAssets, renderer = TestTemplateRenderer)
             assertTrue(Files.isRegularFile(separateAssets.resolve("templates/保存_1920x1080_按钮_12x10_2_3.png")))
             assertEquals(0L, Files.list(customOutput).use { it.count() })
         } finally {
             resume.countDown()
             assertEquals("injected aliased export failure", running.get(10, TimeUnit.SECONDS)?.message)
         }
-        SplitTemplateExport.export(f.data, f.source, customAssets)
+        SplitTemplateExport.export(f.data, f.source, customAssets, renderer = TestTemplateRenderer)
         assertTrue(Files.isRegularFile(customOutput.resolve("保存_1920x1080_按钮_12x10_2_3.png")), "all physical resources must be released on failure")
     }
 
@@ -1171,10 +1178,10 @@ class SplitTemplateExportTest {
         val f = fixture()
         for (file in listOf(f.assets.resolve("templates/LabelEnum.py"), f.source.resolve("LabelEnum.py"))) {
             assertFailsWith<IllegalArgumentException> {
-                SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = file, writeEnum = { _, _ -> })
+                SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = file, writeEnum = { _, _ -> }, renderer = TestTemplateRenderer)
             }
         }
-        assertFailsWith<IllegalArgumentException> { SplitTemplateExport.export(f.data, f.source, f.source) }
+        assertFailsWith<IllegalArgumentException> { SplitTemplateExport.export(f.data, f.source, f.source, renderer = TestTemplateRenderer) }
     }
 
     @Test
