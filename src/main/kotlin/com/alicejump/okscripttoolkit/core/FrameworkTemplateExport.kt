@@ -149,7 +149,8 @@ internal fun frameworkExportData(data: CocoData, sourceText: String?): ObjectNod
             val old = oldRows[id] as? ObjectNode
             val oldNormalized = normalizedRows[id]
             val merged = old?.deepCopy() ?: json.createObjectNode()
-            for ((key, value) in row.fields()) {
+            for (key in row.fieldNames()) {
+                val value = row.get(key)
                 if (old == null || oldNormalized?.get(key) != value) merged.set<JsonNode>(key, value)
             }
             rows.add(merged)
