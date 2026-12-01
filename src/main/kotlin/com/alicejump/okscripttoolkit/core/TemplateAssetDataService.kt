@@ -95,7 +95,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             val requireSourceUnchanged = sourceSnapshotGuard(source)
             try {
                 SplitTemplateExport.export(
-                    snapshot.data, source.directory, Paths.get(targetFolder), snapshot.revision,
+                    snapshot.data, source.physicalDirectory, Paths.get(targetFolder), snapshot.revision,
                     enumFile?.let(Paths::get),
                     { staged, labels -> generateLabelEnum(staged.toString(), labels, enumFile!!, enumClassName) },
                     expectedEnumRevision = expectedEnumRevision,
@@ -145,7 +145,7 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         val snapshot = source.snapshot
         val requireSourceUnchanged = sourceSnapshotGuard(source)
         val nativeData = frameworkExportData(snapshot.data, snapshot.revision)
-        val sourceDirectory = source.directory
+        val sourceDirectory = source.physicalDirectory
         val physicalSource = source.physicalDirectory
         val cocoTarget = targetDir.resolve("coco_annotations.json")
         val sourceFiles = snapshot.data.images.map { sourceDirectory.resolve(it.fileName) } +
@@ -380,7 +380,8 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             !source.bytes.contentEquals(acceptedText.toByteArray(Charsets.UTF_8))) throw changed()
         val expectedData = serializeCoco(expected.data)
         return {
-            if (resolveTemplatePhysicalPath(sourceFile) != physicalSource) throw changed()
+            if (resolveTemplatePhysicalPath(sourceFile) != physicalSource ||
+                resolveTemplatePhysicalPath(captured.directory) != captured.physicalDirectory) throw changed()
             synchronized(this) {
                 // A shared service can load another project while this export owns its frozen source.
                 if (annotationFile?.let(::resolveTemplatePhysicalPath) == physicalSource) {

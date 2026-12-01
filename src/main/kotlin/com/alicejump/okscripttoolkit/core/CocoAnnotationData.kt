@@ -394,15 +394,19 @@ open class CocoAnnotationData(
         if (readErrors.isNotEmpty()) return false
         val text = serializeCoco(data).toPrettyString() + "\n"
         try {
-            if (legacy && Files.isRegularFile(target)) {
-                Files.copy(target, target.resolveSibling(target.fileName.toString() + ".pre-coco." + java.util.UUID.randomUUID() + ".bak"))
+            // Publishers own separate services; their destination reservations also protect registrations.
+            val images = templateFolder?.let { directory -> data.images.map { directory.resolve(it.fileName) } }.orEmpty()
+            return TemplateExportLocks.withResources(target, additionalResources = images) {
+                if (legacy && Files.isRegularFile(target)) {
+                    Files.copy(target, target.resolveSibling(target.fileName.toString() + ".pre-coco." + java.util.UUID.randomUUID() + ".bak"))
+                }
+                if (!writeAnnotationText(target, text)) { lastError = "write"; return@withResources false }
+                revision = text
+                legacy = false
+                cocoData = data
+                AnnotationDataChanges.notify(target)
+                true
             }
-            if (!writeAnnotationText(target, text)) { lastError = "write"; return false }
-            revision = text
-            legacy = false
-            cocoData = data
-            AnnotationDataChanges.notify(target)
-            return true
         } catch (e: Exception) {
             LOG.warn("Failed to save COCO data", e)
             lastError = "write"
@@ -448,9 +452,11 @@ open class CocoAnnotationData(
             ?: emptyList()
     }
 
+    @Synchronized
     fun addImageEntry(fileName: String, width: Int, height: Int): CocoImage {
         cocoData.findImageByFileName(fileName)?.let { return it }
-        return cocoData.addImage(fileName, width, height)
+        val file = templateFolder?.resolve(fileName) ?: return cocoData.addImage(fileName, width, height)
+        return TemplateExportLocks.withResources(file) { cocoData.addImage(fileName, width, height) }
     }
 
     fun removeImageEntry(imageId: Int) {
@@ -589,8 +595,6 @@ open class CocoAnnotationData(
      */
     @Synchronized
     fun importImages(sourceFiles: List<File>, targetDir: File, convertBmp: Boolean = false): Int {
-        if (!targetDir.isDirectory && !targetDir.mkdirs()) return 0
-
         val extensions = setOf("png", "jpg", "jpeg", "bmp")
         // 序号占位同时看磁盘与 COCO：COCO 里已登记、磁盘上暂时没有的序号也要避开，
         // 否则新建的文件会与旧标注撞名（对齐 VSCode 版 nextImageName 的两处来源）。
@@ -610,18 +614,24 @@ open class CocoAnnotationData(
                 val convert = convertBmp && ext == "bmp"
                 val targetName = "$next.${if (convert) "png" else ext}"
                 val targetFile = File(targetDir, targetName)
-                val staged = Files.createTempFile(targetDir.toPath(), ".ok-import-", ".tmp")
-                try {
-                    if (convert) {
-                        val image = javax.imageio.ImageIO.read(sourceFile) ?: continue
-                        if (!javax.imageio.ImageIO.write(image, "png", staged.toFile())) continue
-                    } else {
-                        Files.copy(sourceFile.toPath(), staged, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                // Reserve the file, not its parent: an export may be a harmless child of the source directory.
+                val imported = TemplateExportLocks.withResources(targetFile.toPath()) {
+                    if (!targetDir.isDirectory && !targetDir.mkdirs()) return@withResources false
+                    val staged = Files.createTempFile(targetDir.toPath(), ".ok-import-", ".tmp")
+                    try {
+                        if (convert) {
+                            val image = javax.imageio.ImageIO.read(sourceFile) ?: return@withResources false
+                            if (!javax.imageio.ImageIO.write(image, "png", staged.toFile())) return@withResources false
+                        } else {
+                            Files.copy(sourceFile.toPath(), staged, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        }
+                        Files.move(staged, targetFile.toPath())
+                    } finally {
+                        Files.deleteIfExists(staged)
                     }
-                    Files.move(staged, targetFile.toPath())
-                } finally {
-                    Files.deleteIfExists(staged)
+                    true
                 }
+                if (!imported) continue
                 occupiedNames.add(next.toString())
                 count++
                 AnnotationDataChanges.notify(targetFile.toPath())

@@ -13,6 +13,7 @@ import com.alicejump.okscripttoolkit.core.ResourceAuthoring
 import com.alicejump.okscripttoolkit.core.ScreenshotCapture
 import com.alicejump.okscripttoolkit.core.TemplateAssetDataService
 import com.alicejump.okscripttoolkit.core.TemplateEnumRevisionChangedException
+import com.alicejump.okscripttoolkit.core.TemplateExportLocks
 import com.alicejump.okscripttoolkit.core.TemplateExportReservation
 import com.alicejump.okscripttoolkit.core.TemplateExportRolledBackException
 import com.alicejump.okscripttoolkit.core.TemplateImage
@@ -500,10 +501,12 @@ internal class PublishingAnnotationManagerPanel(private val project: Project) : 
         val outputDirectory = root.resolve(directory)
         val method = HardForegroundToggle.methodOverride(hardForeground)
         CompletableFuture.supplyAsync {
-            Files.createDirectories(outputDirectory)
             data.load(root.toString(), directory)
             val output = outputDirectory.resolve(data.nextImageName() + ".png")
-            ScreenshotCapture(project).captureInteractive(output, method) { }
+            TemplateExportLocks.withResources(output) {
+                Files.createDirectories(outputDirectory)
+                ScreenshotCapture(project).captureInteractive(output, method) { }
+            }
         }.whenComplete { result, error -> SwingUtilities.invokeLater {
             if (disposed || project.isDisposed) return@invokeLater
             if (error != null || (result != null && result != ScreenshotCapture.CANCELLED)) {

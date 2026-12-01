@@ -463,6 +463,134 @@ class FrameworkTemplateExportTest {
     }
 
     @Test
+    fun `other authoring services cannot write reserved Packed images and can retry after commit or rollback`() {
+        for (rollback in listOf(false, true)) {
+            val f = fixture()
+            val target = Files.createDirectories(f.source.resolve("runtime"))
+            val images = Files.createDirectories(target.resolve("images"))
+            Files.writeString(images.resolve("old.png"), "old packed")
+            Files.writeString(target.resolve("coco_annotations.json"), "old coco")
+            val originalImage = Files.readAllBytes(f.source.resolve("original.png"))
+            val originalCoco = Files.readAllBytes(f.source.resolve("coco_annotations.json"))
+            val project = Proxy.newProxyInstance(Project::class.java.classLoader, arrayOf(Project::class.java)) { _, _, _ -> null } as Project
+            // The UI can switch authoring directories while the publisher owns its original service.
+            val switched = TemplateAssetDataService(project).also {
+                it.load(f.root.toString(), f.root.relativize(images).toString())
+            }
+            val original = TemplateAssetDataService(project).also { it.load(f.root.toString(), "ok_templates") }
+            val input = f.source.resolve("original.png").toFile()
+            val edit = CocoAnnotationEdit("1.png", 12 to 10, listOf("new" to intArrayOf(1, 1, 2, 2)))
+            val nestedEdit = edit.copy(fileName = "runtime/images/late.png")
+            var checked = false
+            var nativeWorkspace: Path? = null
+            f.service.templateRenderer = TemplateRenderer { request ->
+                nativeWorkspace = request.outputDirectory.parent
+                TestTemplateRenderer.render(request)
+            }
+            fun publish() = f.service.saveToAssets(target.toString(), false, null, TemplateExportFormat.PACKED,
+                expectedEnumRevision = null, beforeCommit = {
+                    checked = true
+                    assertEquals(0, switched.importImages(listOf(input), images.toFile()))
+                    assertFalse(switched.saveAnnotationEdits(listOf(edit)))
+                    assertFalse(switched.save())
+                    assertFailsWith<IllegalStateException> { switched.addImageEntry("1.png", 12, 10) }
+                    assertTrue(switched.data.images.isEmpty())
+                    assertFalse(Files.exists(images.resolve("1.png")))
+                    assertFalse(Files.exists(images.resolve("coco_annotations.json")))
+                    assertFalse(original.saveAnnotationEdits(listOf(nestedEdit)))
+                    assertFailsWith<IllegalStateException> { original.addImageEntry("runtime/images/late.png", 12, 10) }
+                    assertEquals(listOf("original.png"), original.data.images.map { it.fileName })
+                    assertContentEquals(originalCoco, Files.readAllBytes(f.source.resolve("coco_annotations.json")))
+                    var captured = false
+                    assertFailsWith<IllegalStateException> {
+                        TemplateExportLocks.withResources(images.resolve("capture.png")) { captured = true }
+                    }
+                    assertFalse(captured, "the screenshot writer must not start inside a reserved output")
+                    assertEquals(1, original.importImages(listOf(input), f.source.toFile()),
+                        "ordinary source imports remain possible beside a nested export")
+                    if (rollback) {
+                        val stage = Files.list(target).use { files ->
+                            files.filter { it.fileName.toString().startsWith(".ok-toolkit-export-") }.findFirst().orElseThrow()
+                        }
+                        Files.delete(stage.resolve("native/coco_annotations.json"))
+                    }
+                }) { _, _ -> }
+            if (rollback) {
+                assertFailsWith<java.nio.file.NoSuchFileException> { publish() }
+                assertEquals("old packed", Files.readString(images.resolve("old.png")))
+                assertEquals("old coco", Files.readString(target.resolve("coco_annotations.json")))
+            } else {
+                publish()
+                assertContentEquals(originalImage, Files.readAllBytes(images.resolve("0.png")))
+            }
+            assertTrue(checked)
+            assertFalse(Files.exists(checkNotNull(nativeWorkspace)))
+            assertContentEquals(originalImage, Files.readAllBytes(f.source.resolve("1.png")))
+            assertContentEquals(originalCoco, Files.readAllBytes(f.source.resolve("coco_annotations.json")))
+            assertEquals(1, switched.importImages(listOf(input), images.toFile()))
+            switched.addImageEntry("1.png", 12, 10)
+            assertTrue(switched.saveAnnotationEdits(listOf(edit)))
+            assertTrue(switched.save())
+            TemplateExportLocks.withResources(images.resolve("capture.png")) {
+                Files.write(images.resolve("capture.png"), originalImage)
+            }
+            assertContentEquals(originalImage, Files.readAllBytes(images.resolve("1.png")))
+            assertContentEquals(originalImage, Files.readAllBytes(images.resolve("capture.png")))
+            assertNoTemplateStaging(f.root)
+        }
+    }
+
+    @Test
+    fun `retargeted source directory sharing the same COCO cannot change native input or published assets`() {
+        for (format in TemplateExportFormat.entries) {
+            val f = fixture()
+            val sourceImage = Files.readAllBytes(f.source.resolve("original.png"))
+            val sourceCoco = Files.readAllBytes(f.source.resolve("coco_annotations.json"))
+            val authoring = Files.move(f.source.resolve("coco_annotations.json"), f.root.resolve("shared-coco.json"))
+            val originalSource = Files.move(f.source, f.root.resolve("source-a"))
+            val otherSource = Files.createDirectories(f.root.resolve("source-b"))
+            val otherImage = BufferedImage(12, 10, BufferedImage.TYPE_INT_RGB)
+            for (y in 0 until otherImage.height) for (x in 0 until otherImage.width) otherImage.setRGB(x, y, 0x654321)
+            try { assertTrue(ImageIO.write(otherImage, "png", otherSource.resolve("original.png").toFile())) }
+            finally { otherImage.flush() }
+            val otherBytes = Files.readAllBytes(otherSource.resolve("original.png"))
+            TestFileLinks.createSymbolicLink(originalSource.resolve("coco_annotations.json"), authoring)
+            TestFileLinks.createSymbolicLink(otherSource.resolve("coco_annotations.json"), authoring)
+            TestFileLinks.createSymbolicLink(f.source, originalSource)
+            assertTrue(Files.isSameFile(originalSource.resolve("coco_annotations.json"), otherSource.resolve("coco_annotations.json")))
+            f.service.load(f.root.toString(), "ok_templates")
+            var switched = false
+            var rendered = false
+            f.service.templateRenderer = TemplateRenderer { request ->
+                rendered = true
+                assertEquals(originalSource.toRealPath(), request.sourceDirectory)
+                assertEquals(mapOf("7" to templateSourceHash(sourceImage)), request.sourceHashes)
+                TestTemplateRenderer.render(request)
+            }
+            val error = assertFailsWith<IllegalStateException>(format.name) {
+                f.service.saveToAssets(f.assets.toString(), false, null, format) { _, _ ->
+                    if (!switched) {
+                        switched = true
+                        Files.delete(f.source)
+                        TestFileLinks.createSymbolicLink(f.source, otherSource)
+                    }
+                }
+            }
+            assertTrue(switched)
+            assertTrue(rendered, "the native input stays bound to the original image directory")
+            assertEquals(OkScriptToolkitBundle.message("templateAsset.exportSourceChanged"), error.message)
+            assertEquals(otherSource.toRealPath(), f.source.toRealPath())
+            assertEquals("old packed", Files.readString(f.assets.resolve("images/old.png")))
+            assertEquals("old coco", Files.readString(f.assets.resolve("coco_annotations.json")))
+            assertEquals("old split", Files.readString(f.assets.resolve("templates/old_12x10_0_0.png")))
+            assertContentEquals(sourceCoco, Files.readAllBytes(authoring))
+            assertContentEquals(sourceImage, Files.readAllBytes(originalSource.resolve("original.png")))
+            assertContentEquals(otherBytes, Files.readAllBytes(otherSource.resolve("original.png")))
+            assertNoTemplateStaging(f.root)
+        }
+    }
+
+    @Test
     fun `native BMP and JPEG files named png cannot replace either published format or enums`() {
         for (format in TemplateExportFormat.entries) for (encoding in listOf("BMP", "JPEG")) {
             val f = fixture()
