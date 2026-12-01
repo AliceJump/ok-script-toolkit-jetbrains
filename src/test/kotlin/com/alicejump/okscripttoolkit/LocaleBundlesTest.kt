@@ -11,6 +11,8 @@ class LocaleBundlesTest {
     fun `absent IDE application uses JVM locale for default bundle lookup`() {
         assertNull(ApplicationManager.getApplication())
         val previous = Locale.getDefault()
+        val previousDisplay = Locale.getDefault(Locale.Category.DISPLAY)
+        val previousFormat = Locale.getDefault(Locale.Category.FORMAT)
         try {
             Locale.setDefault(Locale.SIMPLIFIED_CHINESE)
             assertEquals(Locale.SIMPLIFIED_CHINESE, LocaleBundles.ideLocale())
@@ -20,6 +22,8 @@ class LocaleBundlesTest {
             )
         } finally {
             Locale.setDefault(previous)
+            Locale.setDefault(Locale.Category.DISPLAY, previousDisplay)
+            Locale.setDefault(Locale.Category.FORMAT, previousFormat)
         }
     }
 

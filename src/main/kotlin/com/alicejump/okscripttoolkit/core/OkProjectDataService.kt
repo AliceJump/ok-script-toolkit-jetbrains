@@ -475,8 +475,8 @@ class OkProjectDataService(private val project: Project) {
             fun flush() {
                 val id = msgid?.toString(StandardCharsets.UTF_8)
                 val value = msgstr?.toString(StandardCharsets.UTF_8)
-                if (!fuzzy && !id.isNullOrEmpty() && value != null) {
-                    entries += id to value
+                if (!fuzzy && !id.isNullOrEmpty()) {
+                    entries += id to (value ?: "")
                 }
                 msgid = null
                 msgstr = null
@@ -488,9 +488,16 @@ class OkProjectDataService(private val project: Project) {
                 val line = raw.trim()
                 // PO whitespace does not end an entry or detach its flags/continuations.
                 if (line.isEmpty()) return@forEach
+                if (line.startsWith("#~")) {
+                    // Obsolete entries may have ordinary #, fuzzy flags before them.
+                    // Consume those flags with the discarded entry, not the next live one.
+                    flush()
+                    return@forEach
+                }
                 if (line.startsWith('#')) {
-                    if (msgid != null) flush()
+                    // Ordinary comments may separate fields or quoted continuations.
                     if (line.startsWith("#,")) {
+                        if (msgid != null && msgstr != null) flush()
                         val flags = line.removePrefix("#,").split(',').map { it.trim() }
                         if ("fuzzy" in flags) fuzzy = true
                     }

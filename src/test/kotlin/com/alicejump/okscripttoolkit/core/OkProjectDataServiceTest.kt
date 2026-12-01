@@ -82,6 +82,75 @@ class OkProjectDataServiceTest {
     }
 
     @Test
+    fun `parse PO preserves fields and continuations across comments with untranslated fallback`() {
+        val entries = OkProjectDataService.parsePo("""
+            msgid "Open"
+            # translator note between fields
+            msgstr "Abrir"
+
+            msgid "Contin"
+            # translator note within the source text
+            "ued"
+            msgstr "Tra"
+            # translator note within the translation
+            "ducido"
+
+            msgid "Untranslated"
+            # no translation supplied
+            msgstr ""
+
+            msgid "Missing translation field"
+            # retain the source key while the entry is being edited
+
+            msgid "After"
+            msgstr "Despues"
+        """.trimIndent()).toMap()
+
+        assertEquals(mapOf(
+            "Open" to "Abrir",
+            "Continued" to "Traducido",
+            "Untranslated" to "",
+            "Missing translation field" to "",
+            "After" to "Despues",
+        ), entries)
+    }
+
+    @Test
+    fun `parse PO does not leak obsolete fuzzy flags into following live entries`() {
+        val entries = OkProjectDataService.parsePo("""
+            msgid "Before"
+            msgstr "Antes"
+
+            #, fuzzy
+            #~ msgctxt "old context"
+            #~ msgid "Old"
+            #~ msgstr "Viejo"
+
+            msgid "Open"
+            msgstr "Abrir"
+
+            #~ #, fuzzy
+            #~ msgid "Other old entry"
+            #~ msgstr "Otra"
+
+            msgid "Next"
+            msgstr "Siguiente"
+
+            #, fuzzy
+
+            msgid "Live fuzzy"
+
+            msgstr "Must still be skipped"
+
+            msgid "After fuzzy"
+            msgstr "Valid"
+        """.trimIndent()).toMap()
+
+        assertEquals(mapOf("Before" to "Antes", "Open" to "Abrir", "Next" to "Siguiente",
+            "After fuzzy" to "Valid"), entries)
+    }
+
+    @Test
     fun `parse PO decodes numeric escape bytes across adjacent strings and continuation lines`() {
         val entries = OkProjectDataService.parsePo("""
             msgid "caf\303"
