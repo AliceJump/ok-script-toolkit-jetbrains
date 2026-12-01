@@ -1,5 +1,7 @@
 package com.alicejump.okscripttoolkit
 
+import com.intellij.DynamicBundle
+import com.intellij.openapi.application.ApplicationManager
 import java.util.Locale
 import java.util.ResourceBundle
 import java.util.concurrent.ConcurrentHashMap
@@ -14,7 +16,16 @@ internal object LocaleBundles {
     private val caches = ConcurrentHashMap<String, ConcurrentHashMap<Locale, ResourceBundle>>()
     private val noImplicitFallback = ResourceBundle.Control.getNoFallbackControl(ResourceBundle.Control.FORMAT_DEFAULT)
 
-    fun bundle(baseName: String, locale: Locale = Locale.getDefault()): ResourceBundle {
+    /**
+     * Resolves the active IDE language pack locale when running inside IntelliJ Platform,
+     * falling back to [Locale.getDefault] in headless unit tests where the application container is absent.
+     */
+    fun ideLocale(): Locale {
+        if (ApplicationManager.getApplication() == null) return Locale.getDefault()
+        return runCatching { DynamicBundle.getLocale() }.getOrElse { Locale.getDefault() }
+    }
+
+    fun bundle(baseName: String, locale: Locale = ideLocale()): ResourceBundle {
         val cache = caches.computeIfAbsent(baseName) { ConcurrentHashMap() }
         cache[locale]?.let { return it }
         val bundle = loadBundle(baseName, locale)

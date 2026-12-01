@@ -143,7 +143,8 @@ class ScreenshotCapture(private val project: Project) {
         return WindowConfig(
             exe = node.path("exe")?.let { n ->
                 when {
-                    n.isArray -> n.map { it.asText() }
+                    n.isArray -> n.mapNotNull { el -> el.takeIf { it.isTextual && it.asText().isNotBlank() }?.asText() }
+                        .takeIf { it.isNotEmpty() }
                     n.isTextual && n.asText().isNotBlank() -> listOf(n.asText())
                     else -> null
                 }
@@ -160,8 +161,29 @@ class ScreenshotCapture(private val project: Project) {
             templateFolderResolved = node.path("template_folder_resolved").asBoolean(true),
             labelEnumRelativePath = node.path("label_enum_relative_path")
                 ?.takeIf { it.isTextual && it.asText().isNotBlank() }?.asText(),
+            topHwndClass = node.path("top_hwnd_class")?.takeIf { it.isTextual && it.asText().isNotBlank() }?.asText(),
+            titleIsRegex = node.path("title_is_regex").asBoolean(false),
+            captureMethod = node.path("capture_method")?.takeIf { it.isTextual && it.asText().isNotBlank() }?.asText(),
+            args = node.path("args")?.let { n ->
+                when {
+                    n.isArray -> n.mapNotNull { el -> el.takeIf { it.isTextual }?.asText() }.takeIf { it.isNotEmpty() }
+                    n.isTextual && n.asText().isNotBlank() -> listOf(n.asText())
+                    else -> null
+                }
+            },
         ).also { LOG.info("Detected window config: ${it.describe()}") }
     }
+
+    internal fun buildCaptureConfigPayload(windowConfig: WindowConfig?, titleRegex: String?): String =
+        JSON.writeValueAsString(
+            linkedMapOf(
+                "exe" to windowConfig?.exe,
+                "title" to (windowConfig?.title ?: titleRegex),
+                "hwnd_class" to windowConfig?.hwndClass,
+                "top_hwnd_class" to windowConfig?.topHwndClass,
+                "title_is_regex" to (windowConfig?.titleIsRegex == true || (windowConfig == null && !titleRegex.isNullOrBlank())),
+            ),
+        )
 
     /**
      * 执行截图，项目内复用专用解释器及 WGC 会话，每张图请求新帧。
@@ -187,11 +209,7 @@ class ScreenshotCapture(private val project: Project) {
                 error.append(OkScriptToolkitBundle0.message("screenshot.scriptNotFound"))
                 return null
             }
-            val configJson = JSON.writeValueAsString(mapOf(
-                "exe" to windowConfig?.exe,
-                "title" to (windowConfig?.title ?: titleRegex),
-                "hwnd_class" to windowConfig?.hwndClass,
-            ))
+            val configJson = buildCaptureConfigPayload(windowConfig, titleRegex)
             val method = methodOverride?.takeIf { it.isNotBlank() }
                 ?.let { OkScriptToolkitSettings.normalizeCaptureMethod(it) }
                 ?: OkScriptToolkitSettings.getInstance(project).captureMethod()
@@ -249,8 +267,7 @@ class ScreenshotCapture(private val project: Project) {
             LOG.warn("capture probe failed", e)
             return e.message ?: e.javaClass.simpleName
         }
-        val usable = probed != null &&
-            (!probed.exe.isNullOrEmpty() || !probed.title.isNullOrBlank() || !probed.hwndClass.isNullOrBlank())
+        val usable = probed?.hasPrimaryTarget() == true
 
         var config: WindowConfig? = null
         var titleRegex: String? = null
@@ -306,10 +323,19 @@ data class WindowConfig(
     val labelEnumRelativePath: String? = null,
     /** False means the static probe could not determine the main Split source, not that it is disabled. */
     val templateFolderResolved: Boolean = true,
+    val topHwndClass: String? = null,
+    val titleIsRegex: Boolean = false,
+    val captureMethod: String? = null,
+    val args: List<String>? = null,
 ) {
+    /** top_hwnd_class only selects auxiliary windows after a primary target is found. */
+    internal fun hasPrimaryTarget(): Boolean =
+        !exe.isNullOrEmpty() || !title.isNullOrBlank() || !hwndClass.isNullOrBlank()
+
     fun describe(): String = listOfNotNull(
         exe?.takeIf { it.isNotEmpty() }?.let { "exe: ${it.joinToString(", ")}" },
         title?.let { "title: $it" },
         hwndClass?.let { "class: $it" },
+        topHwndClass?.let { "top_class: $it" },
     ).joinToString(" | ")
 }

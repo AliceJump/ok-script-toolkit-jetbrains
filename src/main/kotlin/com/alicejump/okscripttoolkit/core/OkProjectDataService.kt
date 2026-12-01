@@ -11,6 +11,7 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.util.ui.UIUtil
+import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
@@ -455,46 +456,92 @@ class OkProjectDataService(private val project: Project) {
 
     companion object {
         private val LOG = Logger.getInstance(OkProjectDataService::class.java)
+        private val MSGSTR_PLURAL_OTHER = Regex("^msgstr\\[[1-9]\\d*]\\s*\"")
+
+        /**
+         * Parses GNU gettext `.po` entries aligned with `ok-script` runtime semantics:
+         * - Skips `#, fuzzy` entries (which `msgfmt` omits from compiled `.mo` catalogs).
+         * - Isolates `msgctxt` and `msgid_plural` sections so multiline continuations never pollute `msgid`.
+         * - Captures `msgstr[0]` for plural entries while ignoring `msgstr[1..N]`.
+         * - Accumulates escaped bytes across quoted strings before decoding each UTF-8 field.
+         */
         fun parsePo(text: String): List<Pair<String, String>> {
             val entries = mutableListOf<Pair<String, String>>()
-            var msgid: String? = null
-            var msgstr: String? = null
+            var msgid: ByteArrayOutputStream? = null
+            var msgstr: ByteArrayOutputStream? = null
             var section = ""
+            var fuzzy = false
 
             fun flush() {
-                val id = msgid
-                val value = msgstr
-                if (!id.isNullOrEmpty() && value != null) entries += id to value
+                val id = msgid?.toString(StandardCharsets.UTF_8)
+                val value = msgstr?.toString(StandardCharsets.UTF_8)
+                if (!fuzzy && !id.isNullOrEmpty()) {
+                    entries += id to (value ?: "")
+                }
                 msgid = null
                 msgstr = null
                 section = ""
+                fuzzy = false
             }
 
             text.lineSequence().forEach { raw ->
                 val line = raw.trim()
-                if (line.isEmpty() || line.startsWith('#')) {
-                    if (msgid != null && msgstr != null) flush()
+                // PO whitespace does not end an entry or detach its flags/continuations.
+                if (line.isEmpty()) return@forEach
+                if (line.startsWith("#~")) {
+                    // Obsolete entries may have ordinary #, fuzzy flags before them.
+                    // Consume those flags with the discarded entry, not the next live one.
+                    flush()
+                    return@forEach
+                }
+                if (line.startsWith('#')) {
+                    // Ordinary comments may separate fields or quoted continuations.
+                    if (line.startsWith("#,")) {
+                        if (msgid != null && msgstr != null) flush()
+                        val flags = line.removePrefix("#,").split(',').map { it.trim() }
+                        if ("fuzzy" in flags) fuzzy = true
+                    }
                     return@forEach
                 }
                 when {
+                    line.startsWith("msgctxt ") -> {
+                        if (msgid != null) flush()
+                        section = "msgctxt"
+                    }
                     line.startsWith("msgid ") -> {
-                        if (msgid != null && msgstr != null) flush()
-                        msgid = unquotePo(line.removePrefix("msgid "))
-                        msgstr = ""
+                        if (msgid != null && section != "msgctxt") flush()
+                        msgid = ByteArrayOutputStream().apply { write(unquotePoBytes(line.removePrefix("msgid "))) }
+                        msgstr = null
                         section = "msgid"
                     }
+                    line.startsWith("msgid_plural ") -> {
+                        section = "msgid_plural"
+                    }
                     line.startsWith("msgstr ") -> {
-                        msgstr = unquotePo(line.removePrefix("msgstr "))
+                        msgstr = ByteArrayOutputStream().apply { write(unquotePoBytes(line.removePrefix("msgstr "))) }
                         section = "msgstr"
                     }
+                    line.startsWith("msgstr[0]") -> {
+                        val rest = line.removePrefix("msgstr[0]").trimStart()
+                        if (rest.startsWith('"')) {
+                            msgstr = ByteArrayOutputStream().apply { write(unquotePoBytes(rest)) }
+                            section = "msgstr[0]"
+                        }
+                    }
+                    MSGSTR_PLURAL_OTHER.containsMatchIn(line) -> {
+                        section = "msgstr_other"
+                    }
                     line.startsWith('"') -> {
-                        val value = unquotePo(line)
-                        if (section == "msgstr") msgstr = msgstr.orEmpty() + value
-                        else if (section == "msgid") msgid = msgid.orEmpty() + value
+                        val value = unquotePoBytes(line)
+                        if (section == "msgstr" || section == "msgstr[0]") {
+                            msgstr?.write(value)
+                        } else if (section == "msgid") {
+                            msgid?.write(value)
+                        }
                     }
                 }
             }
-            if (msgid != null && msgstr != null) flush()
+            if (msgid != null) flush()
             return entries
         }
 
@@ -530,15 +577,74 @@ class OkProjectDataService(private val project: Project) {
             return if (noSpaces.isNotEmpty() && noSpaces != value) listOf(value, noSpaces) else listOf(value)
         }
 
-        private fun unquotePo(value: String): String {
+        internal fun unquotePo(value: String): String = String(unquotePoBytes(value), StandardCharsets.UTF_8)
+
+        private fun unquotePoBytes(value: String): ByteArray {
             val text = value.trim()
-            if (text.length < 2 || text.first() != '"' || text.last() != '"') return ""
-            return text.substring(1, text.length - 1)
-                .replace("\\n", "\n")
-                .replace("\\t", "\t")
-                .replace("\\r", "\r")
-                .replace("\\\"", "\"")
-                .replace("\\\\", "\\")
+            if (text.length < 2 || text.first() != '"') return byteArrayOf()
+            val out = ByteArrayOutputStream()
+            var i = 0
+            while (i < text.length) {
+                while (i < text.length && text[i].isWhitespace()) i++
+                if (i >= text.length) break
+                if (text[i] != '"') break
+                i++
+                var closed = false
+                while (i < text.length) {
+                    val ch = text[i]
+                    if (ch == '"') {
+                        i++
+                        closed = true
+                        break
+                    }
+                    if (ch == '\\') {
+                        if (i + 1 >= text.length) return byteArrayOf()
+                        i++
+                        when (val esc = text[i]) {
+                            'n' -> { out.write('\n'.code); i++ }
+                            't' -> { out.write('\t'.code); i++ }
+                            'r' -> { out.write('\r'.code); i++ }
+                            '"' -> { out.write('"'.code); i++ }
+                            '\\' -> { out.write('\\'.code); i++ }
+                            'a' -> { out.write(7); i++ }
+                            'b' -> { out.write(8); i++ }
+                            'f' -> { out.write(12); i++ }
+                            'v' -> { out.write(11); i++ }
+                            in '0'..'7' -> {
+                                var end = i + 1
+                                while (end < minOf(i + 3, text.length) && text[end] in '0'..'7') end++
+                                out.write(text.substring(i, end).toInt(8))
+                                i = end
+                            }
+                            'x' -> {
+                                var end = i + 1
+                                var byteValue = 0
+                                while (end < text.length && text[end].isHexDigit()) {
+                                    byteValue = ((byteValue shl 4) or text[end].digitToInt(16)) and 0xff
+                                    end++
+                                }
+                                if (end > i + 1) {
+                                    out.write(byteValue)
+                                    i = end
+                                } else {
+                                    out.write(esc.code)
+                                    i++
+                                }
+                            }
+                            else -> { out.write(esc.toString().toByteArray(StandardCharsets.UTF_8)); i++ }
+                        }
+                    } else {
+                        val start = i
+                        while (i < text.length && text[i] != '"' && text[i] != '\\') i++
+                        out.write(text.substring(start, i).toByteArray(StandardCharsets.UTF_8))
+                    }
+                }
+                if (!closed) return byteArrayOf()
+            }
+            return out.toByteArray()
         }
+
+        private fun Char.isHexDigit(): Boolean =
+            this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'
     }
 }
