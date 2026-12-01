@@ -62,11 +62,34 @@ class ModifyListDialog(
 
         /** 同时匹配选项原始值与本地化标签文本（如 `options_available_labels` 中文名）。 */
         internal fun matchesOptionFilter(value: Any?, label: String?, keyword: String): Boolean {
-            val normalized = keyword.trim().lowercase()
+            val normalized = keyword.trim()
             if (normalized.isEmpty()) return true
-            val rawText = value?.toString().orEmpty().lowercase()
-            val labelText = label.orEmpty().lowercase()
-            return rawText.contains(normalized) || labelText.contains(normalized)
+            val rawText = value?.toString().orEmpty()
+            val labelText = label.orEmpty()
+            return rawText.contains(normalized, ignoreCase = true) || labelText.contains(normalized, ignoreCase = true)
+        }
+
+        internal fun createOptionButtons(
+            available: List<*>,
+            labels: List<*>,
+            onSelect: (Any?) -> Unit,
+        ): List<Pair<Any?, JButton>> = available.mapIndexed { index, value ->
+            value to JButton(labels.getOrNull(index)?.toString() ?: value?.toString().orEmpty()).apply {
+                addActionListener { onSelect(value) }
+            }
+        }
+
+        internal fun filterOptionButtons(buttons: List<Pair<Any?, JButton>>, keyword: String) {
+            buttons.forEach { (value, button) ->
+                button.isVisible = matchesOptionFilter(value, button.text, keyword)
+            }
+        }
+
+        internal fun syncOptionButtonStates(buttons: List<Pair<Any?, JButton>>, working: List<Any?>, allowDup: Boolean) {
+            buttons.forEach { (value, button) ->
+                val taken = working.any { it?.toString().orEmpty() == value?.toString().orEmpty() }
+                button.isEnabled = allowDup || !taken
+            }
         }
     }
 
@@ -81,9 +104,9 @@ class ModifyListDialog(
     private val downButton = JButton(OkScriptToolkitBundle.message("list.moveDown"))
     private val removeButton = JButton(OkScriptToolkitBundle.message("list.removeItem"))
 
-    /** 选项按钮：value → 按钮（双栏模式） */
-    private val optionButtons = LinkedHashMap<Any?, JButton>()
-    private val optionsFlow: JPanel? = available?.let { buildOptionsFlow(it, labels) }
+    /** 按选项位置保留 value 与按钮，重复值的不同标签也参与筛选和状态更新。 */
+    private val optionButtons = createOptionButtons(available.orEmpty(), labels, ::addValue)
+    private val optionsFlow: JPanel? = available?.let { buildOptionsFlow() }
     private val searchField: JBTextField? = if ((available?.size ?: 0) > SEARCH_THRESHOLD) JBTextField() else null
 
     init {
@@ -168,12 +191,9 @@ class ModifyListDialog(
         }
     }
 
-    private fun buildOptionsFlow(available: List<*>, labels: List<*>): JPanel {
+    private fun buildOptionsFlow(): JPanel {
         val flow = JPanel(MigLayout("wrap 3, ins 0, gapy 2", "[grow][grow][grow]"))
-        available.forEachIndexed { index, value ->
-            val button = JButton(labels.getOrNull(index)?.toString() ?: value?.toString().orEmpty())
-            button.addActionListener { addValue(value) }
-            optionButtons[value] = button
+        optionButtons.forEach { (_, button) ->
             flow.add(button, "growx")
         }
         return flow
@@ -193,9 +213,7 @@ class ModifyListDialog(
 
     private fun filterOptions() {
         val keyword = searchField?.text ?: return
-        optionButtons.forEach { (value, button) ->
-            button.isVisible = matchesOptionFilter(value, button.text, keyword)
-        }
+        filterOptionButtons(optionButtons, keyword)
         optionsFlow?.revalidate()
         optionsFlow?.repaint()
     }
@@ -212,12 +230,7 @@ class ModifyListDialog(
         upButton.isEnabled = selectedRow > 0
         downButton.isEnabled = selectedRow in 0 until working.size - 1
         removeButton.isEnabled = selectedRow in working.indices
-        if (optionButtons.isNotEmpty()) {
-            optionButtons.forEach { (value, button) ->
-                val taken = working.any { it?.toString().orEmpty() == value?.toString().orEmpty() }
-                button.isEnabled = allowDup || !taken
-            }
-        }
+        syncOptionButtonStates(optionButtons, working, allowDup)
     }
 
     private fun move(delta: Int) {

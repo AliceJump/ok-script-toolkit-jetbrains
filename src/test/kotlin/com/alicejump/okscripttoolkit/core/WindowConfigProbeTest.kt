@@ -56,6 +56,17 @@ class WindowConfigProbeTest {
     }
 
     @Test
+    fun `auxiliary window class alone cannot select an automatic capture target`() {
+        val topOnly = assertNotNull(capture.windowConfigFromProbe(json.readTree("""{
+            "ok":true,"top_hwnd_class":"LauncherShell"
+        }""")))
+        assertFalse(topOnly.hasPrimaryTarget())
+        assertTrue(topOnly.copy(exe = listOf("game.exe")).hasPrimaryTarget())
+        assertTrue(topOnly.copy(title = "Game").hasPrimaryTarget())
+        assertTrue(topOnly.copy(hwndClass = "UnityWndClass").hasPrimaryTarget())
+    }
+
+    @Test
     fun `omitted old payloads disabled sources and literal paths stay distinguishable`() {
         val omitted = assertNotNull(capture.windowConfigFromProbe(json.readTree("""{"ok":true}""")))
         assertTrue(omitted.templateFolderResolved)

@@ -58,6 +58,67 @@ class OkProjectDataServiceTest {
     }
 
     @Test
+    fun `parse PO ignores blank lines without losing fields continuations or fuzzy flags`() {
+        val entries = OkProjectDataService.parsePo("""
+            msgid "Open"
+
+            msgstr "Abrir"
+
+            #, fuzzy
+
+            msgctxt "menu"
+
+            msgid "Open"
+
+            msgstr "Wrong"
+
+            msgid "Continued"
+            msgstr "Con"
+
+            "tinued"
+        """.trimIndent()).toMap()
+
+        assertEquals(mapOf("Open" to "Abrir", "Continued" to "Continued"), entries)
+    }
+
+    @Test
+    fun `parse PO decodes numeric escape bytes across adjacent strings and continuation lines`() {
+        val entries = OkProjectDataService.parsePo("""
+            msgid "caf\303"
+            "\251"
+            msgstr "caf\xC3" "\xA9"
+
+            msgid "mixed"
+            msgstr "中文😀 caf" "\303"
+            "\251"
+
+            msgid "emoji"
+            msgstr "\360\237"
+            "\230\200"
+
+            msgid "plural"
+            msgid_plural "plurals"
+            msgstr[0] "caf\xC3"
+            "\xA9"
+            msgstr[1] "ignored"
+        """.trimIndent()).toMap()
+
+        assertEquals("café", entries["café"])
+        assertEquals("中文😀 café", entries["mixed"])
+        assertEquals("😀", entries["emoji"])
+        assertEquals("café", entries["plural"])
+    }
+
+    @Test
+    fun `unquotePo consumes complete hexadecimal escapes before decoding bytes`() {
+        assertEquals("\n", OkProjectDataService.unquotePo("\"\\xA\""))
+        assertEquals("A", OkProjectDataService.unquotePo("\"\\x41\""))
+        assertEquals("A", OkProjectDataService.unquotePo("\"\\x041\""))
+        assertEquals("AG", OkProjectDataService.unquotePo("\"\\x0000041G\""))
+        assertEquals("café", OkProjectDataService.unquotePo("\"caf\\303\\251\""))
+    }
+
+    @Test
     fun `unquotePo decodes escapes in single pass without corrupting literal backslash n`() {
         assertEquals("\\n", OkProjectDataService.unquotePo("\"\\\\n\""))
         assertEquals("\n", OkProjectDataService.unquotePo("\"\\n\""))

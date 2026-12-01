@@ -267,12 +267,7 @@ class ScreenshotCapture(private val project: Project) {
             LOG.warn("capture probe failed", e)
             return e.message ?: e.javaClass.simpleName
         }
-        val usable = probed != null && (
-            !probed.exe.isNullOrEmpty() ||
-                !probed.title.isNullOrBlank() ||
-                !probed.hwndClass.isNullOrBlank() ||
-                !probed.topHwndClass.isNullOrBlank()
-            )
+        val usable = probed?.hasPrimaryTarget() == true
 
         var config: WindowConfig? = null
         var titleRegex: String? = null
@@ -333,6 +328,10 @@ data class WindowConfig(
     val captureMethod: String? = null,
     val args: List<String>? = null,
 ) {
+    /** top_hwnd_class only selects auxiliary windows after a primary target is found. */
+    internal fun hasPrimaryTarget(): Boolean =
+        !exe.isNullOrEmpty() || !title.isNullOrBlank() || !hwndClass.isNullOrBlank()
+
     fun describe(): String = listOfNotNull(
         exe?.takeIf { it.isNotEmpty() }?.let { "exe: ${it.joinToString(", ")}" },
         title?.let { "title: $it" },

@@ -1,10 +1,28 @@
 package com.alicejump.okscripttoolkit
 
+import com.intellij.openapi.application.ApplicationManager
 import java.util.Locale
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 
 class LocaleBundlesTest {
+    @Test
+    fun `absent IDE application uses JVM locale for default bundle lookup`() {
+        assertNull(ApplicationManager.getApplication())
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.SIMPLIFIED_CHINESE)
+            assertEquals(Locale.SIMPLIFIED_CHINESE, LocaleBundles.ideLocale())
+            assertEquals(
+                Locale.SIMPLIFIED_CHINESE,
+                LocaleBundles.bundle("messages.OkScriptToolkitAnnotationBundle").locale,
+            )
+        } finally {
+            Locale.setDefault(previous)
+        }
+    }
+
     @Test
     fun `zh HK falls back to zh CN before base bundle`() {
         val bundle = LocaleBundles.bundle(
