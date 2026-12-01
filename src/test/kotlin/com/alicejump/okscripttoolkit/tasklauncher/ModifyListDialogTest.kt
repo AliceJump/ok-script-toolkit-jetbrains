@@ -43,7 +43,7 @@ class ModifyListDialogTest {
             ModifyListDialog.syncOptionButtonStates(buttons, emptyList(), allowDup = false)
             assertTrue(buttons.all { it.second.isVisible && it.second.isEnabled })
             buttons.takeLast(2).forEach { it.second.doClick(0) }
-            assertEquals(listOf("same", "same"), selected)
+            assertEquals(listOf<Any?>("same", "same"), selected)
         }
     }
 }
