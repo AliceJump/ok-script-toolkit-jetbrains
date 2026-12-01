@@ -279,7 +279,7 @@ class FrameworkTemplateExportTest {
             }
             val error = assertFailsWith<IllegalStateException>("$format/$phase") {
                 f.service.saveToAssets(target.toString(), true, enum.toString(), format,
-                    expectedEnumRevision = readTemplateFileRevision(enum),
+                    expectedEnumRevision = readTemplateFileRevision(enum), enumClassName = "Labels",
                     beforeCommit = { if (phase == "commit") addSourceImage() }) { _, _ -> }
             }
             assertEquals(OkScriptToolkitBundle.message("templateAsset.exportSourceChanged"), error.message)
@@ -318,7 +318,7 @@ class FrameworkTemplateExportTest {
             }
             val error = assertFailsWith<IllegalStateException>("$format/$phase") {
                 f.service.saveToAssets(target.toString(), true, enum.toString(), format,
-                    expectedEnumRevision = readTemplateFileRevision(enum),
+                    expectedEnumRevision = readTemplateFileRevision(enum), enumClassName = "Labels",
                     beforeCommit = { if (phase == "commit") addSourceImage() }) { _, _ -> }
             }
             assertEquals(OkScriptToolkitBundle.message("templateAsset.exportSourceChanged"), error.message)
