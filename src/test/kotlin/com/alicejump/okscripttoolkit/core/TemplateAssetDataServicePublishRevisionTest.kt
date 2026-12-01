@@ -166,7 +166,9 @@ class TemplateAssetDataServicePublishRevisionTest {
             f.service.saveToAssets(f.assets.toString(), true, enumFile.toString(), TemplateExportFormat.PACKED,
                 expectedEnumRevision = reviewed, enumClassName = "ApprovedFeatures") { done, total ->
                 val stage = exportStage(f.assets)
-                if (!injected && done == total && stage != null && Files.exists(stage.resolve("coco_annotations.json"))) {
+                if (!injected && done == total && stage != null &&
+                    Files.exists(stage.resolve("native/coco_annotations.json")) &&
+                    Files.exists(stage.resolve("native/images/Labels.py"))) {
                     Files.writeString(enumFile, "external enum")
                     injected = true
                 }
@@ -188,20 +190,22 @@ class TemplateAssetDataServicePublishRevisionTest {
             f.service.saveToAssets(f.assets.toString(), true, enumFile.toString(), TemplateExportFormat.PACKED,
                 expectedEnumRevision = reviewed, enumClassName = "ApprovedFeatures") { done, total ->
                 val stage = exportStage(f.assets)
-                if (!injected && done == total && stage != null && Files.exists(stage.resolve("coco_annotations.json"))) {
-                    Files.writeString(stage.resolve("images/Labels.py"), "external version after rendering")
-                    Files.delete(stage.resolve("coco_annotations.json"))
+                if (!injected && done == total && stage != null &&
+                    Files.exists(stage.resolve("native/coco_annotations.json")) &&
+                    Files.exists(stage.resolve("native/images/Labels.py"))) {
+                    Files.writeString(stage.resolve("native/images/Labels.py"), "external version after rendering")
+                    Files.delete(stage.resolve("native/coco_annotations.json"))
                     injected = true
                 }
             }
         }
         assertTrue(injected)
         val stage = checkNotNull(exportStage(f.assets))
-        assertTrue(error.captures.any { it.file == enumFile && it.captured == stage.resolve("images/Labels.py") })
-        assertTrue(error.message.orEmpty().contains(stage.resolve("images/Labels.py").toString()),
+        assertTrue(error.captures.any { it.file == enumFile && it.captured == stage.resolve("native/images/Labels.py") })
+        assertTrue(error.message.orEmpty().contains(stage.resolve("native/images/Labels.py").toString()),
             "a complete rollback reports retained external files without calling restoration incomplete")
         assertTrue(error.cause != null, "the original commit failure remains available for diagnosis")
-        assertEquals("external version after rendering", Files.readString(stage.resolve("images/Labels.py")))
+        assertEquals("external version after rendering", Files.readString(stage.resolve("native/images/Labels.py")))
         assertEquals("old enum", Files.readString(f.assets.resolve("images/Labels.py")))
         assertEquals("old packed image", Files.readString(f.assets.resolve("images/old.png")))
         assertEquals("old packed annotations", Files.readString(f.assets.resolve("coco_annotations.json")))

@@ -11,6 +11,7 @@ import com.alicejump.okscripttoolkit.core.TemplateAssetDataService
 import com.alicejump.okscripttoolkit.core.TemplateExportFormat
 import com.alicejump.okscripttoolkit.core.TemplateEnumRevisionChangedException
 import com.alicejump.okscripttoolkit.core.TemplatePublishPolicy
+import com.alicejump.okscripttoolkit.core.TestTemplateRenderer
 import com.alicejump.okscripttoolkit.core.WindowConfig
 import com.alicejump.okscripttoolkit.core.readTemplateFileRevision
 import com.alicejump.okscripttoolkit.core.readTemplateFileSnapshot
@@ -210,7 +211,7 @@ class TemplatePublishFlowTest {
             val review = readTemplateEnumForReview(enumFile, "ApprovedLabels")
             val plan = TemplatePublishPlan(root, "assets", enumFile.toString(), format, directory,
                 expectedEnumRevision = review.revision, enumClassName = review.className, enumPhysicalPath = review.physicalPath)
-            val owned = plan.loadData(project)
+            val owned = plan.loadData(project).also { it.templateRenderer = TestTemplateRenderer }
             assertEquals(root.resolve(directory).resolve("coco_annotations.json"), owned.annotationFile)
             var switched = false
             owned.saveToAssets(plan.target.toString(), true, plan.enumFile, format,
@@ -271,7 +272,8 @@ class TemplatePublishFlowTest {
             var stagingStarted = false
             var checkedCommit = false
             val error = assertFailsWith<TemplatePublishValidationException> {
-                plan.loadData(project).saveToAssets(assets.toString(), true, enumFile.toString(), format,
+                plan.loadData(project).also { it.templateRenderer = TestTemplateRenderer }
+                    .saveToAssets(assets.toString(), true, enumFile.toString(), format,
                     expectedEnumRevision = plan.expectedEnumRevision, enumClassName = plan.enumClassName,
                     beforeCommit = {
                         checkedCommit = true

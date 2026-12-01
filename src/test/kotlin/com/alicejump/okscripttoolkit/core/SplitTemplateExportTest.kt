@@ -421,6 +421,7 @@ class SplitTemplateExportTest {
         SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
         val output = f.assets.resolve("templates")
         var sawStagingDirectory = false
+        var sawNativeOutput = false
         SplitTemplateExport.export(f.data, f.source, f.assets, onProgress = { _, _ ->
             val stages = Files.list(output).use { entries ->
                 entries.filter { it.fileName.toString().startsWith(".ok-toolkit-split-") }.toList()
@@ -428,11 +429,16 @@ class SplitTemplateExportTest {
             for (stage in stages) {
                 sawStagingDirectory = true
                 assertEquals(output.toRealPath(), stage.parent.toRealPath(), "backups must stay on the output filesystem, including mount points")
-                assertTrue(Files.isDirectory(stage.resolve("new")))
+                assertTrue(Files.isDirectory(stage.resolve("validation")))
+                if (Files.exists(stage.resolve("new"))) {
+                    assertTrue(Files.isDirectory(stage.resolve("new")))
+                    sawNativeOutput = true
+                }
                 assertEquals(setOf("保存_1920x1080_按钮"), RuntimeTemplateSources.loadSplit(output, f.root).keys)
             }
         }, renderer = TestTemplateRenderer)
         assertTrue(sawStagingDirectory, "the strict loader must ignore the live staging child directory")
+        assertTrue(sawNativeOutput, "the strict loader must also ignore completed native output before commit")
         val original = Files.list(output).use { it.toList() }.single()
         val originalBytes = Files.readAllBytes(original)
         val error = assertFailsWith<IllegalStateException> {
