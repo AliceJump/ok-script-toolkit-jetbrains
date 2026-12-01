@@ -52,6 +52,7 @@ class PythonScriptRunner(private val project: Project) {
         workingDir: File,
         timeoutMs: Long = 15000,
         env: Map<String, String> = emptyMap(),
+        checkCancelled: () -> Unit = {},
     ): ScriptProcessOutput {
         val command = mutableListOf(pythonPath, scriptPath)
         command.addAll(args)
@@ -85,7 +86,21 @@ class PythonScriptRunner(private val project: Project) {
             }
         }.apply { isDaemon = true; start() }
 
-        val completed = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+        val completed = try {
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            var exited = false
+            while (System.nanoTime() < deadline) {
+                checkCancelled()
+                if (process.waitFor(100, TimeUnit.MILLISECONDS)) { exited = true; break }
+            }
+            exited
+        } catch (cancelled: Throwable) {
+            process.destroyForcibly()
+            process.waitFor(5, TimeUnit.SECONDS)
+            stdoutThread.join(2000)
+            stderrThread.join(2000)
+            throw cancelled
+        }
         val isTimeout = !completed
         if (isTimeout) {
             process.destroyForcibly()
@@ -160,6 +175,7 @@ object PythonScriptLocator {
         "connect_game.py",
         "overlay_host.py",
         "global_hotkey.py",
+        "export_templates.py",
     )
 
     private data class BundledResources(val scripts: Map<String, ByteArray>, val digest: String)

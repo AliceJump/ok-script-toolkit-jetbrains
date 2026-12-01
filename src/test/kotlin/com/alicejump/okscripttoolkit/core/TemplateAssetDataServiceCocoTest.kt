@@ -38,7 +38,7 @@ class TemplateAssetDataServiceCocoTest {
         val source = root.resolve("source.png")
         javax.imageio.ImageIO.write(java.awt.image.BufferedImage(3, 2, java.awt.image.BufferedImage.TYPE_INT_RGB), "png", source)
         val project = Proxy.newProxyInstance(Project::class.java.classLoader, arrayOf(Project::class.java)) { _, _, _ -> null } as Project
-        val service = TemplateAssetDataService(project)
+        val service = TemplateAssetDataService(project).also { it.templateRenderer = TestTemplateRenderer }
         val changed = mutableListOf<java.nio.file.Path>()
         AnnotationDataChanges.subscribe { changed.add(it) }.use {
             assertEquals(1, service.importImages(listOf(source), target))
@@ -70,7 +70,7 @@ class TemplateAssetDataServiceCocoTest {
             Project::class.java.classLoader,
             arrayOf(Project::class.java),
         ) { _, _, _ -> null } as Project
-        return TemplateAssetDataService(project).also { it.load(root.absolutePath, "ok_templates") }
+        return TemplateAssetDataService(project).also { it.templateRenderer = TestTemplateRenderer }.also { it.load(root.absolutePath, "ok_templates") }
     }
 
     @Test
@@ -183,7 +183,7 @@ class TemplateAssetDataServiceCocoTest {
             Project::class.java.classLoader,
             arrayOf(Project::class.java),
         ) { _, _, _ -> null } as Project
-        val service = TemplateAssetDataService(project)
+        val service = TemplateAssetDataService(project).also { it.templateRenderer = TestTemplateRenderer }
         service.load(root.absolutePath, "ok_templates")
 
         assertEquals("shot_001", coco.filenameKey("nested\\SHOT_001.PNG"))

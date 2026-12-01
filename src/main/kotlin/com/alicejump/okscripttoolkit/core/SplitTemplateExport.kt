@@ -119,7 +119,9 @@ object SplitTemplateExport {
         enumFile: Path? = null,
         writeEnum: ((Path, List<String>) -> Unit)? = null,
         onProgress: (Int, Int) -> Unit = { _, _ -> },
-    ): Unit = export(data, sourceFolder, targetFolder, sourceText, enumFile, writeEnum, expectedEnumRevision = null, onProgress = onProgress)
+        renderer: TemplateRenderer,
+    ): Unit = export(data, sourceFolder, targetFolder, sourceText, enumFile, writeEnum, expectedEnumRevision = null,
+        onProgress = onProgress, renderer = renderer)
 
     fun export(
         data: CocoData,
@@ -132,8 +134,9 @@ object SplitTemplateExport {
         beforeCommit: () -> Unit = {},
         reservation: TemplateExportReservation? = null,
         onProgress: (Int, Int) -> Unit = { _, _ -> },
+        renderer: TemplateRenderer,
     ): Unit = export(data, sourceFolder, targetFolder, sourceText, enumFile, writeEnum, expectedEnumRevision,
-        beforeCommit, reservation, onProgress, SplitTemplateFileOperations())
+        beforeCommit, reservation, onProgress, SplitTemplateFileOperations(), renderer)
 
     internal fun export(
         data: CocoData,
@@ -147,6 +150,7 @@ object SplitTemplateExport {
         reservation: TemplateExportReservation? = null,
         onProgress: (Int, Int) -> Unit = { _, _ -> },
         fileOperations: SplitTemplateFileOperations,
+        renderer: TemplateRenderer,
     ): Unit = TemplateExportLocks.withResources(targetFolder, enumFile, listOf(targetFolder.resolve("templates")), reservation) {
         val source = resolveTemplatePhysicalPath(sourceFolder)
         val requestedOutput = targetFolder.resolve("templates")
@@ -173,11 +177,16 @@ object SplitTemplateExport {
         val workspaces = linkedMapOf<Path, Path>()
         val moves = mutableListOf<TemplateFileMove>()
         try {
-            val rendered = Files.createDirectory(stage.resolve("new"))
+            val validation = Files.createDirectory(stage.resolve("validation"))
+            val rendered = stage.resolve("new")
             val seen = linkedMapOf<String, String>()
             val folded = mutableSetOf<String>()
+            val dimensions = mutableMapOf<String, Pair<Int, Int>>()
+            val sourceHashes = mutableMapOf<String, String>()
+            val pathHashes = mutableMapOf<Path, String>()
             var previousSource: Path? = null
             var previousImage: BufferedImage? = null
+            var previousHash = ""
             for ((index, annotation) in data.annotations.withIndex()) {
                 onProgress(index, data.annotations.size)
                 val info = images[annotation.imageId] ?: error(message("templateAsset.sourceInvalid"))
@@ -185,9 +194,16 @@ object SplitTemplateExport {
                 val imagePath = sourceFolder.resolve(info.fileName).normalize()
                 require(isPathInsideRoot(sourceFolder.toString(), imagePath.toString())) { message("templateAsset.splitSourceOverlap") }
                 if (previousSource != imagePath) {
-                    previousImage = RuntimeTemplateSources.readCompleteImage(imagePath)
+                    val sourceBytes = Files.readAllBytes(imagePath)
+                    previousHash = templateSourceHash(sourceBytes)
+                    require(pathHashes.putIfAbsent(imagePath, previousHash)?.let { it == previousHash } != false) {
+                        message("templateAsset.nativeSourceChanged", info.fileName)
+                    }
+                    previousImage?.flush()
+                    previousImage = RuntimeTemplateSources.readCompleteImage(imagePath, sourceBytes)
                     previousSource = imagePath
                 }
+                sourceHashes[info.id.toString()] = previousHash
                 val image = checkNotNull(previousImage)
                 val bbox = rawBoxes[annotation.id] ?: annotation.bbox.map(Int::toDouble)
                 require(bbox.size == 4 && bbox.all(Double::isFinite)) { message("templateAsset.splitInvalidGeometry", name) }
@@ -212,15 +228,28 @@ object SplitTemplateExport {
                 }
                 val prior = seen[name]
                 if (prior != null) {
-                    require(prior == filename && Files.readAllBytes(rendered.resolve(prior)).contentEquals(bytes)) {
+                    require(prior == filename && Files.readAllBytes(validation.resolve(prior)).contentEquals(bytes)) {
                         message("templateAsset.splitDuplicate", name)
                     }
                 } else {
                     require(folded.add(SplitTemplateFormat.caseFold(filename))) { message("templateAsset.splitCollision", name) }
                     require(!Files.isDirectory(output.resolve(filename), NOFOLLOW_LINKS)) { message("templateAsset.splitInvalidFile", filename) }
-                    Files.write(rendered.resolve(filename), bytes)
+                    Files.write(validation.resolve(filename), bytes)
                     seen[name] = filename
+                    dimensions[filename] = crop.width to crop.height
                 }
+                crop.flush()
+            }
+            previousImage?.flush()
+            val request = TemplateRenderRequest(TemplateExportFormat.SPLIT, sourceFolder, rendered,
+                frameworkExportData(data, sourceText), sourceHashes = sourceHashes, validationDirectory = validation)
+            val nativeFiles = validateTemplateRenderOutput(request, renderer.render(request))
+            require(nativeFiles.toSet() == seen.values.toSet()) { message("templateAsset.nativeOutputInvalid") }
+            for (filename in nativeFiles) {
+                val image = RuntimeTemplateSources.readCompleteImage(rendered.resolve(filename))
+                try {
+                    require((image.width to image.height) == dimensions.getValue(filename)) { message("templateAsset.nativeOutputInvalid") }
+                } finally { image.flush() }
             }
             var stagedEnum: Path? = null
             if (enumTarget != null && writeEnum != null) {

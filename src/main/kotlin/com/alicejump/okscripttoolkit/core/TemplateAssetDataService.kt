@@ -5,36 +5,17 @@ import com.alicejump.okscripttoolkit.settings.OkScriptToolkitSettings
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.SerializationFeature
-import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
-import java.awt.image.BufferedImage
 import java.io.File
 import java.util.Locale
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
-import java.time.Instant
-import javax.imageio.ImageIO
 
 private val JSON = ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT)
-
-// ── COCO data classes ────────────────────────────────────────────
-
-private class PackedPage(
-    val imgIds: MutableList<Int> = mutableListOf(),
-    val occupancy: MutableList<IntArray> = mutableListOf(),
-)
-
-private class Page(
-    val W: Int,
-    val H: Int,
-    val items: MutableList<AnnotatedEntry> = mutableListOf(),
-)
-
-private data class AnnotatedEntry(val img: CocoImage, val ann: CocoAnnotation)
 
 // ── Service ──────────────────────────────────────────────────────
 
@@ -50,6 +31,9 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
     }
 
     private var projectDir: String = ""
+    internal var templateRenderer = TemplateRenderer { request ->
+        FrameworkTemplateExport.render(project, projectDir, request)
+    }
 
     @Synchronized
     override fun load(projectDir: String, templatesDir: String): CocoData {
@@ -59,10 +43,8 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
 
     /**
      * Split 导出交由 [SplitTemplateExport]；API 默认保留旧打包格式以兼容现有调用。
-     * saveToAssets 打包导出（对齐 VSCode 版与 ok-script FeatureSet.compress_coco 语义）：
-     * 只处理有标注图片 -> 按原始尺寸分组 -> 组内 bbox 互不重叠的原图共享同一页
-     * 画布（原坐标粘贴）-> 每页输出 images/<n>.png -> 重写 target/coco_annotations.json
-     * （bbox 保留原坐标、清理无引用分类）-> 可选生成 LabelEnum.py。
+     * Packed 由当前项目的 ok-script 原生生成器写入私有暂存目录。
+     * 保留框架元数据、来源 ID 与既有页面分配，再统一提交图片、COCO 和可选枚举。
      * 在后台线程调用；onProgress 汇报 (done, total)。
      */
     fun saveToAssets(
@@ -107,15 +89,17 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
             require(isPathInsideRoot(projectDir, Paths.get(targetFolder, "templates").toString())) {
                 OkScriptToolkitBundle.message("templateAsset.splitSourceOverlap")
             }
+            val snapshot = annotationSnapshot()
             try {
                 SplitTemplateExport.export(
-                    cocoData, checkNotNull(templateFolder), Paths.get(targetFolder), revision,
+                    snapshot.data, checkNotNull(templateFolder), Paths.get(targetFolder), snapshot.revision,
                     enumFile?.let(Paths::get),
                     { staged, labels -> generateLabelEnum(staged.toString(), labels, enumFile!!, enumClassName) },
                     expectedEnumRevision = expectedEnumRevision,
                     beforeCommit = beforeCommit,
                     reservation = reservation,
                     onProgress = onProgress,
+                    renderer = templateRenderer,
                 )
             } catch (published: PublishedTemplateBackupsChangedException) {
                 AnnotationDataChanges.notify(Paths.get(targetFolder, "templates"))
@@ -153,149 +137,45 @@ class TemplateAssetDataService(private val project: Project) : CocoAnnotationDat
         }
         requireMovableImages()
 
-        // 1. 只处理有标注的图片
-        val annotatedImages = cocoData.images.filter { img ->
-            cocoData.annotations.any { it.imageId == img.id }
-        }
-
-        // 2. 按原始尺寸分组（头读尺寸优先，失败回退 COCO 记录值）
-        val dimGroups = linkedMapOf<String, MutableList<AnnotatedEntry>>()
-
-        for (img in annotatedImages) {
-            val srcFile = templateFolder?.resolve(img.fileName)?.toFile() ?: continue
-            if (!srcFile.exists()) continue
-            var imgW = img.width
-            var imgH = img.height
-            readImageHeaderSize(srcFile)?.let { (w, h) ->
-                imgW = w
-                imgH = h
-            }
-            for (ann in cocoData.annotationsForImage(img.id)) {
-                val key = "${imgW}x${imgH}"
-                dimGroups.getOrPut(key) { mutableListOf() }.add(AnnotatedEntry(img.copy(width = imgW, height = imgH), ann))
-            }
-        }
-
-        // 3. 组内 bin-packing：bbox 互不重叠的原图共享同一页
-        val pageList = mutableListOf<Page>()
-        for ((_, entries) in dimGroups) {
-            val W = entries.first().img.width
-            val H = entries.first().img.height
-
-            val imgRects = linkedMapOf<Int, MutableList<IntArray>>()
-            for (e in entries) {
-                imgRects.getOrPut(e.img.id) { mutableListOf() }.add(
-                    intArrayOf(e.ann.bbox[0], e.ann.bbox[1], e.ann.bbox[0] + e.ann.bbox[2], e.ann.bbox[1] + e.ann.bbox[3]),
-                )
-            }
-
-            val pages = mutableListOf<PackedPage>()
-            for (imgId in imgRects.keys) {
-                val rects = imgRects[imgId] ?: continue
-                var assigned = false
-                for (page in pages) {
-                    val conflict = rects.any { cRect ->
-                        page.occupancy.any { pRect ->
-                            cRect[0] < pRect[2] && cRect[2] > pRect[0] && cRect[1] < pRect[3] && cRect[3] > pRect[1]
-                        }
-                    }
-                    if (!conflict) {
-                        page.imgIds.add(imgId)
-                        page.occupancy.addAll(rects)
-                        assigned = true
-                        break
-                    }
-                }
-                if (!assigned) {
-                    pages.add(PackedPage(mutableListOf(imgId), rects.toMutableList()))
-                }
-            }
-
-            for (page in pages) {
-                val ids = page.imgIds.toHashSet()
-                pageList.add(Page(W, H, entries.filter { it.img.id in ids }.toMutableList<AnnotatedEntry>()))
-            }
-        }
-
-        // 4. 确定性命名：第 i 页 -> images/<i+1>.png；COCO 元数据先构建
-        val newImages = mutableListOf<CocoImage>()
-        val newAnnotations = mutableListOf<CocoAnnotation>()
-        var nextAnnId = 1
-        for ((pageIndex, page) in pageList.withIndex()) {
-            val packedImgId = pageIndex + 1
-            newImages.add(CocoImage(packedImgId, "images/$packedImgId.png", page.W, page.H))
-            for (it in page.items) {
-                val bw = it.ann.bbox[2]
-                val bh = it.ann.bbox[3]
-                newAnnotations.add(
-                    CocoAnnotation(nextAnnId++, packedImgId, it.ann.categoryId, it.ann.bbox.copyOf(), bw * bh),
-                )
-            }
-        }
+        val snapshot = annotationSnapshot()
+        val nativeData = frameworkExportData(snapshot.data, snapshot.revision)
+        val cocoTarget = targetDir.resolve("coco_annotations.json")
+        val previousCoco = if (Files.isRegularFile(cocoTarget)) Files.readString(cocoTarget) else null
 
         // 图片与 COCO 写进目标目录内；枚举稍后在其目标目录所在卷单独暂存。
         Files.createDirectories(targetDir)
         val stagingRoot = Files.createTempDirectory(targetDir, ".ok-toolkit-export-")
-        val stagedImagesDir = stagingRoot.resolve("images")
+        val nativeOutput = stagingRoot.resolve("native")
+        val stagedImagesDir = nativeOutput.resolve("images")
         var enumStagingRoot: Path? = null
         var enumWorkspace: Path? = null
         var protectedEnum: TemplateFileMove? = null
         var preserveStaging = false
         try {
-        Files.createDirectories(stagedImagesDir)
-        // 5. 渲染全部页：白底画布 + 原坐标粘贴（同源图多 bbox 只解码一次）
-        val total = pageList.size
-        var completed = 0
-        onProgress(completed, total)
-        for ((pageIndex, page) in pageList.withIndex()) {
-            val canvas = java.awt.image.BufferedImage(page.W, page.H, java.awt.image.BufferedImage.TYPE_INT_RGB)
-            val canvasG = canvas.createGraphics()
-            canvasG.color = java.awt.Color.WHITE
-            canvasG.fillRect(0, 0, page.W, page.H)
-            canvasG.dispose()
-
-            val byImage = linkedMapOf<String, MutableList<IntArray>>()
-            for (it in page.items) {
-                byImage.getOrPut(it.img.fileName) { mutableListOf() }.add(it.ann.bbox.copyOf())
+        val total = snapshot.data.annotations.size
+        onProgress(0, total)
+        val sourceDirectory = checkNotNull(templateFolder)
+        val referencedIds = snapshot.data.annotations.map { it.imageId }.toSet()
+        val sourceHashes = snapshot.data.images.filter { it.id in referencedIds }.associate { image ->
+            val source = sourceDirectory.resolve(image.fileName).normalize()
+            require(isPathInsideRoot(sourceDirectory.toString(), source.toString())) {
+                OkScriptToolkitBundle.message("templateAsset.splitSourceOverlap")
             }
-            for ((fileName, rects) in byImage) {
-                val srcFile = templateFolder?.resolve(fileName)?.toFile() ?: continue
-                val decoded = runCatching { ImageIO.read(srcFile) }.getOrNull() ?: continue
-                val g = canvas.createGraphics()
-                for (r in rects) {
-                    val x1 = r[0].coerceAtLeast(0)
-                    val y1 = r[1].coerceAtLeast(0)
-                    val x2 = (r[0] + r[2]).coerceAtMost(page.W)
-                    val y2 = (r[1] + r[3]).coerceAtMost(page.H)
-                    if (x2 > x1 && y2 > y1) {
-                        g.drawImage(decoded.getSubimage(x1, y1, x2 - x1, y2 - y1), x1, y1, null)
-                    }
-                }
-                g.dispose()
-            }
-
-            val outPath = stagedImagesDir.resolve("${pageIndex + 1}.png")
-            Files.createDirectories(outPath.parent)
-            check(ImageIO.write(canvas, "png", outPath.toFile())) { "PNG writer unavailable" }
-            completed++
-            onProgress(completed, total)
+            image.id.toString() to templateSourceHash(Files.readAllBytes(source))
         }
-
-        // 6. 重写 target 的 coco_annotations.json（清理无引用分类）
-        val usedCatIds = newAnnotations.map { it.categoryId }.toSet()
-        val croppedCoco = CocoData(
-            newImages.toMutableList(),
-            newAnnotations.toMutableList(),
-            cocoData.categories.filter { it.id in usedCatIds }.toMutableList(),
-        )
-
-        val cocoTarget = targetDir.resolve("coco_annotations.json")
-        val stagedCoco = stagingRoot.resolve("coco_annotations.json")
-        JSON.writerWithDefaultPrettyPrinter().writeValue(stagedCoco.toFile(), serializeCoco(croppedCoco))
+        val request = TemplateRenderRequest(TemplateExportFormat.PACKED, sourceDirectory,
+            nativeOutput, nativeData, previousCoco, sourceHashes)
+        val nativeFiles = validateTemplateRenderOutput(request, templateRenderer.render(request))
+        val stagedCoco = nativeOutput.resolve("coco_annotations.json")
+        val croppedCoco = readNativePackedData(nativeOutput, nativeFiles)
+        Files.createDirectories(stagedImagesDir)
+        val completed = total
+        onProgress(completed, total)
 
         var stagedEnum: Path? = null
         if (enumFile != null) {
-            val labels = croppedCoco.categories.map { it.name }.sorted()
+            val usedCategories = croppedCoco.annotations.map { it.categoryId }.toSet()
+            val labels = croppedCoco.categories.filter { it.id in usedCategories }.map { it.name }.sorted()
             stagedEnum = if (enumInImages) {
                 stagedImagesDir.resolve(enumRelativeInImages!!)
             } else {

@@ -27,7 +27,7 @@ class TemplateAssetDataServicePublishRevisionTest {
             mutableListOf(CocoAnnotation(1, 1, 1, intArrayOf(2, 3, 4, 2), 8)), mutableListOf(CocoCategory(1, "button")))
         Files.writeString(source.resolve("coco_annotations.json"), CocoAnnotationData.serializeCoco(data).toString())
         val project = Proxy.newProxyInstance(Project::class.java.classLoader, arrayOf(Project::class.java)) { _, _, _ -> null } as Project
-        val service = TemplateAssetDataService(project).also { it.load(root.toString(), "ok_templates") }
+        val service = TemplateAssetDataService(project).also { it.templateRenderer = TestTemplateRenderer }.also { it.load(root.toString(), "ok_templates") }
         val assets = Files.createDirectories(root.resolve("assets"))
         Files.writeString(Files.createDirectories(assets.resolve("images")).resolve("old.png"), "old packed image")
         Files.writeString(Files.createDirectories(assets.resolve("templates")).resolve("old_20x12_0_0.png"), "old Split crop")

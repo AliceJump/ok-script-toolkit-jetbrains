@@ -109,8 +109,11 @@ object RuntimeTemplateSources {
     }
 
     /** Shared by runtime loading and Split export so damaged source pixels are never republished. */
-    internal fun readCompleteImage(file: Path): BufferedImage = try {
-        ImageIO.createImageInputStream(file.toFile()).use { input ->
+    internal fun readCompleteImage(file: Path): BufferedImage = readCompleteImage(file, null)
+
+    /** Export validation decodes the exact bytes whose digest is passed to the native renderer. */
+    internal fun readCompleteImage(file: Path, bytes: ByteArray?): BufferedImage = try {
+        ImageIO.createImageInputStream(bytes?.let(::ByteArrayInputStream) ?: file.toFile()).use { input ->
             requireNotNull(input) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
             JpegExifOrientation.requireUnoriented(input)
             validatePngStream(input, file)
