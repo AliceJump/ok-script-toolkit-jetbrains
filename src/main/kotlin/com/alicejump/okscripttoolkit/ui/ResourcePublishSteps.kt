@@ -13,14 +13,14 @@ internal class TemplatePublishReservationHolder : AutoCloseable {
     private var reservation: TemplateExportReservation? = null
 
     fun covers(plan: TemplatePublishPlan): Boolean {
-        val additional = if (plan.format == TemplateExportFormat.SPLIT) listOf(plan.target.resolve("templates")) else emptyList()
+        val additional = listOf(plan.target.resolve(if (plan.format == TemplateExportFormat.SPLIT) "templates" else "images"))
         val keys = (listOfNotNull(plan.target, plan.enumFile?.let(Path::of)) + additional).map(::resolveTemplatePhysicalPath)
         return reservation?.let { current -> keys.all { key -> current.keys.any { key.startsWith(it) } } } == true
     }
 
     fun reserve(plan: TemplatePublishPlan) {
         val enum = plan.enumFile?.let(Path::of)
-        val additional = if (plan.format == TemplateExportFormat.SPLIT) listOf(plan.target.resolve("templates")) else emptyList()
+        val additional = listOf(plan.target.resolve(if (plan.format == TemplateExportFormat.SPLIT) "templates" else "images"))
         if (covers(plan)) return
         close()
         reservation = TemplateExportLocks.reserve(plan.target, enum, additional)

@@ -394,15 +394,20 @@ open class CocoAnnotationData(
         if (readErrors.isNotEmpty()) return false
         val text = serializeCoco(data).toPrettyString() + "\n"
         try {
-            if (legacy && Files.isRegularFile(target)) {
-                Files.copy(target, target.resolveSibling(target.fileName.toString() + ".pre-coco." + java.util.UUID.randomUUID() + ".bak"))
+            // Publishers own separate services; their destination reservations also protect registrations.
+            val images = templateFolder?.let { directory -> data.images.map { directory.resolve(it.fileName) } }.orEmpty()
+            val written = TemplateExportLocks.withResources(target, additionalResources = images) {
+                if (legacy && Files.isRegularFile(target)) {
+                    Files.copy(target, target.resolveSibling(target.fileName.toString() + ".pre-coco." + java.util.UUID.randomUUID() + ".bak"))
+                }
+                if (!writeAnnotationText(target, text)) { lastError = "write"; return@withResources false }
+                revision = text
+                legacy = false
+                cocoData = data
+                true
             }
-            if (!writeAnnotationText(target, text)) { lastError = "write"; return false }
-            revision = text
-            legacy = false
-            cocoData = data
-            AnnotationDataChanges.notify(target)
-            return true
+            if (written) AnnotationDataChanges.notify(target)
+            return written
         } catch (e: Exception) {
             LOG.warn("Failed to save COCO data", e)
             lastError = "write"
@@ -448,9 +453,11 @@ open class CocoAnnotationData(
             ?: emptyList()
     }
 
+    @Synchronized
     fun addImageEntry(fileName: String, width: Int, height: Int): CocoImage {
         cocoData.findImageByFileName(fileName)?.let { return it }
-        return cocoData.addImage(fileName, width, height)
+        val file = templateFolder?.resolve(fileName) ?: return cocoData.addImage(fileName, width, height)
+        return TemplateExportLocks.withResources(file) { cocoData.addImage(fileName, width, height) }
     }
 
     fun removeImageEntry(imageId: Int) {
@@ -569,10 +576,14 @@ open class CocoAnnotationData(
      * 下一个可用图片名：纯数字递增（对齐 VSCode 版 nextImageName），
      * 以 COCO 已有图片的基名为占位判断依据，模板名即数字序号。
      */
-    fun nextImageName(): String {
+    fun nextImageName(): String = nextImageName(templateFolder)
+
+    /** Read only the requested directory, even if this shared service has since loaded another source. */
+    @Synchronized
+    internal fun nextImageName(directory: Path?): String {
         val existing = cocoData.images.mapTo(mutableSetOf()) { it.fileName.substringBeforeLast('.') }
-        templateFolder?.toFile()?.listFiles()?.forEach { if (it.isFile) existing += it.nameWithoutExtension }
-        templateFolder?.let { existing.addAll(reservedImageNames(it)) }
+        directory?.toFile()?.listFiles()?.forEach { existing += it.nameWithoutExtension }
+        directory?.let { existing.addAll(reservedImageNames(it)) }
         var i = 1
         while (i.toString() in existing) i++
         return i.toString()
@@ -589,15 +600,15 @@ open class CocoAnnotationData(
      */
     @Synchronized
     fun importImages(sourceFiles: List<File>, targetDir: File, convertBmp: Boolean = false): Int {
-        if (!targetDir.isDirectory && !targetDir.mkdirs()) return 0
-
+        // Keep reservation keys, staging and publication on the same directory if an alias moves.
+        val directory = try { resolveTemplatePhysicalPath(targetDir.toPath()).toFile() } catch (_: Exception) { return 0 }
         val extensions = setOf("png", "jpg", "jpeg", "bmp")
         // 序号占位同时看磁盘与 COCO：COCO 里已登记、磁盘上暂时没有的序号也要避开，
         // 否则新建的文件会与旧标注撞名（对齐 VSCode 版 nextImageName 的两处来源）。
-        val occupiedNames = targetDir.listFiles()?.mapTo(mutableSetOf()) { it.nameWithoutExtension } ?: mutableSetOf()
+        val occupiedNames = directory.listFiles()?.mapTo(mutableSetOf()) { it.nameWithoutExtension } ?: mutableSetOf()
         occupiedNames.addAll(cocoData.images.map { it.fileName.substringBeforeLast('.') })
         // Read reservations from the target even when this service has not been loaded yet.
-        occupiedNames.addAll(reservedImageNames(targetDir.toPath()))
+        occupiedNames.addAll(reservedImageNames(directory.toPath()))
         var count = 0
         for (sourceFile in sourceFiles) {
             try {
@@ -606,25 +617,46 @@ open class CocoAnnotationData(
                 if (ext !in extensions) continue
 
                 var next = 1
-                while (next.toString() in occupiedNames) next++
                 val convert = convertBmp && ext == "bmp"
-                val targetName = "$next.${if (convert) "png" else ext}"
-                val targetFile = File(targetDir, targetName)
-                val staged = Files.createTempFile(targetDir.toPath(), ".ok-import-", ".tmp")
-                try {
-                    if (convert) {
-                        val image = javax.imageio.ImageIO.read(sourceFile) ?: continue
-                        if (!javax.imageio.ImageIO.write(image, "png", staged.toFile())) continue
-                    } else {
-                        Files.copy(sourceFile.toPath(), staged, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                while (true) {
+                    while (next.toString() in occupiedNames) next++
+                    val targetName = "$next.${if (convert) "png" else ext}"
+                    val targetFile = File(directory, targetName)
+                    var retry = false
+                    // Reserve the file, not its parent: an export may be a harmless child of the source directory.
+                    val imported = TemplateExportLocks.withResources(targetFile.toPath()) {
+                        // Another service may have created or registered this name before our reservation began.
+                        // Read only the target files; importing must not reload or update this service's COCO.
+                        val reserved = reservedImageNames(directory.toPath()) +
+                            directory.listFiles().orEmpty().map { it.nameWithoutExtension }
+                        if (next.toString() in reserved) {
+                            occupiedNames.addAll(reserved)
+                            retry = true
+                            return@withResources false
+                        }
+                        if (!directory.isDirectory && !directory.mkdirs()) return@withResources false
+                        val staged = Files.createTempFile(directory.toPath(), ".ok-import-", ".tmp")
+                        try {
+                            if (convert) {
+                                val image = javax.imageio.ImageIO.read(sourceFile) ?: return@withResources false
+                                if (!javax.imageio.ImageIO.write(image, "png", staged.toFile())) return@withResources false
+                            } else {
+                                Files.copy(sourceFile.toPath(), staged, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                            }
+                            Files.move(staged, targetFile.toPath())
+                        } finally {
+                            Files.deleteIfExists(staged)
+                        }
+                        true
                     }
-                    Files.move(staged, targetFile.toPath())
-                } finally {
-                    Files.deleteIfExists(staged)
+                    if (retry) continue
+                    if (imported) {
+                        occupiedNames.add(next.toString())
+                        count++
+                        AnnotationDataChanges.notify(targetFile.toPath())
+                    }
+                    break
                 }
-                occupiedNames.add(next.toString())
-                count++
-                AnnotationDataChanges.notify(targetFile.toPath())
             } catch (_: Exception) {
                 // 跳过失败的文件
             }

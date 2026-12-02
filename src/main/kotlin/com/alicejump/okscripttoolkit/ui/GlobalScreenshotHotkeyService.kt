@@ -4,6 +4,8 @@ import com.alicejump.okscripttoolkit.AnnotationUiBundle
 import com.alicejump.okscripttoolkit.core.OkProjectDataService
 import com.alicejump.okscripttoolkit.core.PythonScriptLocator
 import com.alicejump.okscripttoolkit.core.ScreenshotCapture
+import com.alicejump.okscripttoolkit.core.TemplateExportLocks
+import com.alicejump.okscripttoolkit.core.resolveTemplatePhysicalPath
 import com.alicejump.okscripttoolkit.settings.OkScriptToolkitSettings
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
@@ -149,9 +151,13 @@ class GlobalScreenshotHotkeyService : Disposable {
         if (!captureInProgress.compareAndSet(false, true)) return
         CompletableFuture.supplyAsync {
             if (disposed || project.isDisposed) return@supplyAsync ScreenshotCapture.CANCELLED
-            Files.createDirectories(outputDirectory)
-            val output = outputDirectory.resolve("screenshot_${UUID.randomUUID()}.png")
-            ScreenshotCapture(project).captureInteractive(output)
+            val physicalDirectory = resolveTemplatePhysicalPath(outputDirectory)
+            val output = physicalDirectory.resolve("screenshot_${UUID.randomUUID()}.png")
+            TemplateExportLocks.withResources(output) {
+                if (disposed || project.isDisposed) return@withResources ScreenshotCapture.CANCELLED
+                Files.createDirectories(physicalDirectory)
+                ScreenshotCapture(project).captureInteractive(output)
+            }
         }.whenComplete { result, error ->
             captureInProgress.set(false)
             ApplicationManager.getApplication().invokeLater {

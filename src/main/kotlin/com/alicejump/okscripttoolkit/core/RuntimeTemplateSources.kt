@@ -112,11 +112,16 @@ object RuntimeTemplateSources {
     internal fun readCompleteImage(file: Path): BufferedImage = readCompleteImage(file, null)
 
     /** Export validation decodes the exact bytes whose digest is passed to the native renderer. */
-    internal fun readCompleteImage(file: Path, bytes: ByteArray?): BufferedImage = try {
+    internal fun readCompleteImage(file: Path, bytes: ByteArray?): BufferedImage = readCompleteImage(file, bytes, requirePng = false)
+
+    /** Native template artifacts must be PNG containers, regardless of ImageIO's format sniffing. */
+    internal fun readCompletePng(file: Path): BufferedImage = readCompleteImage(file, null, requirePng = true)
+
+    private fun readCompleteImage(file: Path, bytes: ByteArray?, requirePng: Boolean): BufferedImage = try {
         ImageIO.createImageInputStream(bytes?.let(::ByteArrayInputStream) ?: file.toFile()).use { input ->
             requireNotNull(input) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
             JpegExifOrientation.requireUnoriented(input)
-            validatePngStream(input, file)
+            validatePngStream(input, file, requirePng)
             val readers = ImageIO.getImageReaders(input)
             require(readers.hasNext()) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }
             val reader = readers.next()
@@ -149,10 +154,11 @@ object RuntimeTemplateSources {
         "JFIF markers not allowed in JFIF JPEG thumbnail; ignored",
     ) || Regex("Corrupt JPEG data: [0-9]+ extraneous bytes before marker 0xd9").matches(warning)
 
-    private fun validatePngStream(input: ImageInputStream, file: Path) {
+    private fun validatePngStream(input: ImageInputStream, file: Path, requirePng: Boolean) {
         val signature = ByteArray(8)
         input.readFully(signature)
         if (!signature.contentEquals(byteArrayOf(137.toByte(), 80, 78, 71, 13, 10, 26, 10))) {
+            require(!requirePng) { OkScriptToolkitBundle.message("templateAsset.nativeOutputInvalid") }
             input.seek(0)
             return
         }
