@@ -765,7 +765,9 @@ class FrameworkTemplateExportTest {
             assertEquals(TemplateExportFormat.SPLIT, request.format)
             assertEquals(mapOf("7" to templateSourceHash(original)), request.sourceHashes)
             assertFalse(Files.exists(request.outputDirectory))
-            assertTrue(request.validationDirectory != request.outputDirectory)
+            assertFalse(Files.exists(request.outputDirectory.parent.resolve("validation")))
+            assertEquals(emptyList(), Files.list(request.outputDirectory.parent).use { it.toList() },
+                "only the native renderer should create crop files")
             val image = BufferedImage(4, 2, BufferedImage.TYPE_INT_RGB)
             for (y in 0..1) for (x in 0..3) image.setRGB(x, y, 0x010203)
             val output = Files.createDirectories(request.outputDirectory).resolve("button_12x10_2_3.png")

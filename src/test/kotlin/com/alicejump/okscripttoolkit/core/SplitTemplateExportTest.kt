@@ -248,6 +248,37 @@ class SplitTemplateExportTest {
     }
 
     @Test
+    fun `duplicate RGB validation ignores alpha but rejects changed pixels and dimensions without replacing output`() {
+        val f = fixture()
+        val other = BufferedImage(12, 10, BufferedImage.TYPE_INT_ARGB)
+        for (y in 0 until 10) for (x in 0 until 12) other.setRGB(x, y, (200 shl 24) or (f.image.getRGB(x, y) and 0xffffff))
+        val otherSource = f.source.resolve("other.png")
+        ImageIO.write(other, "png", otherSource.toFile())
+        f.data.images += CocoImage(2, "other.png", 12, 10)
+        f.data.annotations += f.data.annotations.first().copy(id = 2, imageId = 2)
+        SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
+        val output = f.assets.resolve("templates")
+        val file = Files.list(output).use { it.toList().single() }
+        val original = Files.readAllBytes(file)
+        other.setRGB(2, 3, other.getRGB(2, 3) xor 1)
+        ImageIO.write(other, "png", otherSource.toFile())
+        assertFailsWith<IllegalArgumentException> {
+            SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
+        }
+        assertContentEquals(original, Files.readAllBytes(file))
+        f.data.categories[0] = CocoCategory(1, "box_area")
+        SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
+        val box = output.resolve("box_area_12x10_2_3.png")
+        val boxBytes = Files.readAllBytes(box)
+        f.data.annotations[1] = f.data.annotations[1].copy(bbox = intArrayOf(2, 3, 5, 2))
+        assertFailsWith<IllegalArgumentException> {
+            SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
+        }
+        assertContentEquals(boxBytes, Files.readAllBytes(box))
+        assertNoTemplateStaging(f.root)
+    }
+
+    @Test
     fun `invalid names geometry duplicates and casefold collisions leave old output untouched`() {
         for (fault in listOf("name", "geometry", "duplicate", "casefold")) {
             val f = fixture()
@@ -429,7 +460,7 @@ class SplitTemplateExportTest {
             for (stage in stages) {
                 sawStagingDirectory = true
                 assertEquals(output.toRealPath(), stage.parent.toRealPath(), "backups must stay on the output filesystem, including mount points")
-                assertTrue(Files.isDirectory(stage.resolve("validation")))
+                assertFalse(Files.exists(stage.resolve("validation")))
                 if (Files.exists(stage.resolve("new"))) {
                     assertTrue(Files.isDirectory(stage.resolve("new")))
                     sawNativeOutput = true

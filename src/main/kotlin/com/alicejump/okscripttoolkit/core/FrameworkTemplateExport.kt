@@ -21,8 +21,6 @@ data class TemplateRenderRequest(
     val data: ObjectNode,
     val previousCoco: String? = null,
     val sourceHashes: Map<String, String> = emptyMap(),
-    /** Host validation products are separate from native output and never sent to Python. */
-    val validationDirectory: Path? = null,
 )
 
 fun interface TemplateRenderer {

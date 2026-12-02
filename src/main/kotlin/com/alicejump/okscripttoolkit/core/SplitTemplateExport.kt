@@ -5,12 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import java.awt.color.ColorSpace
 import java.awt.image.BufferedImage
 import java.awt.image.IndexColorModel
-import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.security.MessageDigest
 import java.util.Locale
-import javax.imageio.ImageIO
 
 enum class TemplateExportFormat { PACKED, SPLIT }
 
@@ -169,6 +168,7 @@ object SplitTemplateExport {
         val rawBoxes = sourceBboxes(sourceText, data)
         val images = data.images.associateBy { it.id }
         val categories = data.categories.associate { it.id to it.name }
+        val nameCounts = data.annotations.groupingBy { categories[it.categoryId] }.eachCount()
         onProgress(0, data.annotations.size)
         Files.createDirectories(output)
         val stage = Files.createTempDirectory(output, ".ok-toolkit-split-")
@@ -177,11 +177,11 @@ object SplitTemplateExport {
         val workspaces = linkedMapOf<Path, Path>()
         val moves = mutableListOf<TemplateFileMove>()
         try {
-            val validation = Files.createDirectory(stage.resolve("validation"))
             val rendered = stage.resolve("new")
             val seen = linkedMapOf<String, String>()
             val folded = mutableSetOf<String>()
             val dimensions = mutableMapOf<String, Pair<Int, Int>>()
+            val duplicateHashes = mutableMapOf<String, ByteArray>()
             val sourceHashes = mutableMapOf<String, String>()
             val pathHashes = mutableMapOf<Path, String>()
             var previousSource: Path? = null
@@ -217,32 +217,28 @@ object SplitTemplateExport {
                     message("templateAsset.splitInvalidGeometry", name)
                 }
                 val filename = SplitTemplateFormat.filename(name, image.width, image.height, x1, y1)
-                val crop = BufferedImage(x2 - x1, y2 - y1, BufferedImage.TYPE_INT_RGB)
-                val rgbAt = splitRgbReader(image)
-                for (y in 0 until crop.height) for (x in 0 until crop.width) {
-                    crop.setRGB(x, y, if (name.startsWith("box_")) 0xffffff else rgbAt(x + x1, y + y1))
-                }
-                val bytes = ByteArrayOutputStream().use { buffer ->
-                    check(ImageIO.write(crop, "png", buffer)) { message("templateAsset.splitReadImage", info.fileName) }
-                    buffer.toByteArray()
-                }
+                val size = (x2 - x1) to (y2 - y1)
+                // Unique names need no crop. Repeated names compare RGB samples without
+                // PNG encoding; box_ output is white and the framework ignores alpha.
+                val hash = if (nameCounts.getValue(name) > 1 && !name.startsWith("box_"))
+                    cropRgbHash(image, x1, y1, size.first, size.second) else null
                 val prior = seen[name]
                 if (prior != null) {
-                    require(prior == filename && Files.readAllBytes(validation.resolve(prior)).contentEquals(bytes)) {
+                    require(prior == filename && dimensions.getValue(prior) == size &&
+                        (hash == null || duplicateHashes.getValue(name).contentEquals(hash))) {
                         message("templateAsset.splitDuplicate", name)
                     }
                 } else {
                     require(folded.add(SplitTemplateFormat.caseFold(filename))) { message("templateAsset.splitCollision", name) }
                     require(!Files.isDirectory(output.resolve(filename), NOFOLLOW_LINKS)) { message("templateAsset.splitInvalidFile", filename) }
-                    Files.write(validation.resolve(filename), bytes)
                     seen[name] = filename
-                    dimensions[filename] = crop.width to crop.height
+                    dimensions[filename] = size
+                    if (hash != null) duplicateHashes[name] = hash
                 }
-                crop.flush()
             }
             previousImage?.flush()
             val request = TemplateRenderRequest(TemplateExportFormat.SPLIT, sourceFolder, rendered,
-                frameworkExportData(data, sourceText), sourceHashes = sourceHashes, validationDirectory = validation)
+                frameworkExportData(data, sourceText), sourceHashes = sourceHashes)
             val nativeFiles = validateTemplateRenderOutput(request, renderer.render(request))
             require(nativeFiles.toSet() == seen.values.toSet()) { message("templateAsset.nativeOutputInvalid") }
             for (filename in nativeFiles) {
@@ -344,7 +340,23 @@ object SplitTemplateExport {
         }
     }
 
-    private fun splitRgbReader(image: BufferedImage): (Int, Int) -> Int {
+    private fun cropRgbHash(image: BufferedImage, x: Int, y: Int, width: Int, height: Int): ByteArray {
+        val hash = MessageDigest.getInstance("SHA-256")
+        val rgbAt = splitRgbReader(image)
+        val row = ByteArray(Math.multiplyExact(width, 3))
+        for (dy in 0 until height) {
+            for (dx in 0 until width) {
+                val rgb = rgbAt(x + dx, y + dy)
+                row[dx * 3] = (rgb ushr 16).toByte()
+                row[dx * 3 + 1] = (rgb ushr 8).toByte()
+                row[dx * 3 + 2] = rgb.toByte()
+            }
+            hash.update(row)
+        }
+        return hash.digest()
+    }
+
+    internal fun splitRgbReader(image: BufferedImage): (Int, Int) -> Int {
         val model = image.colorModel
         val channels = when (model.colorSpace.type) {
             ColorSpace.TYPE_GRAY -> 1
