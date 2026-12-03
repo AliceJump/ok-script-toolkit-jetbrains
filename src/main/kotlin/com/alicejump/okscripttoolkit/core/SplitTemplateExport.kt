@@ -241,11 +241,17 @@ object SplitTemplateExport {
                 frameworkExportData(data, sourceText), sourceHashes = sourceHashes)
             val nativeFiles = validateTemplateRenderOutput(request, renderer.render(request))
             require(nativeFiles.toSet() == seen.values.toSet()) { message("templateAsset.nativeOutputInvalid") }
+            val unchangedFiles = mutableSetOf<String>()
             for (filename in nativeFiles) {
-                val image = RuntimeTemplateSources.readCompletePng(rendered.resolve(filename))
+                val file = rendered.resolve(filename)
+                val snapshot = readTemplateFileSnapshot(file)
+                val revision = requireNotNull(snapshot.revision as? TemplateFileRevision.Present) { message("templateAsset.nativeOutputInvalid") }
+                val image = RuntimeTemplateSources.readCompletePng(file, snapshot.bytes)
                 try {
                     require((image.width to image.height) == dimensions.getValue(filename)) { message("templateAsset.nativeOutputInvalid") }
                 } finally { image.flush() }
+                val original = existingRevisions[filename] as? TemplateFileRevision.Present
+                if (original != null && original.size == revision.size && original.sha256 == revision.sha256) unchangedFiles += filename
             }
             var stagedEnum: Path? = null
             if (enumTarget != null && writeEnum != null) {
@@ -278,6 +284,7 @@ object SplitTemplateExport {
                 if (original != null) replacements[original] = filename
             }
             for (original in existing) {
+                if (original in unchangedFiles) continue
                 val replacement = replacements[original]
                 moves += TemplateFileMove(output.resolve(replacement ?: original), replacement?.let(rendered::resolve),
                     stage.resolve("old").resolve(original), existingRevisions.getValue(original), changed, original = output.resolve(original))
@@ -298,14 +305,18 @@ object SplitTemplateExport {
             beforeCommit()
             check(resolveTemplatePhysicalPath(requestedOutput) == output) { message("templateAsset.splitOutputChanged") }
             if (enumFile != null && resolveTemplatePhysicalPath(enumFile) != enumTarget) throw TemplateEnumRevisionChangedException(enumFile)
-            // Keep the final callback next to capture. Full content checks still follow each capture.
+            // Unchanged files stay public, so verify their full version instead of a captured backup.
             require(existingFiles(output) == existing) { message("templateAsset.splitOutputChanged") }
+            for (filename in unchangedFiles) requireTemplateFileRevision(output.resolve(filename), existingRevisions.getValue(filename), changed)
             for (move in moves) requireTemplateFileMetadata(move.original, move.expected, move.changed)
             try {
                 for (move in moves) {
                     fileOperations.commit(move, workspaces.getValue(move.destination.parent))
                 }
                 require(existingFiles(output).toSet() == newFiles) { message("templateAsset.splitOutputChanged") }
+                if (moves.isNotEmpty()) {
+                    for (filename in unchangedFiles) requireTemplateFileRevision(output.resolve(filename), existingRevisions.getValue(filename), changed)
+                }
             } catch (error: Throwable) {
                 val failures = mutableListOf<Throwable>()
                 val retained = mutableListOf<TemplateRollbackCapture>()

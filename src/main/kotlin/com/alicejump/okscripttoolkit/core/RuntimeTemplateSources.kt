@@ -117,6 +117,8 @@ object RuntimeTemplateSources {
     /** Native template artifacts must be PNG containers, regardless of ImageIO's format sniffing. */
     internal fun readCompletePng(file: Path): BufferedImage = readCompleteImage(file, null, requirePng = true)
 
+    internal fun readCompletePng(file: Path, bytes: ByteArray): BufferedImage = readCompleteImage(file, bytes, requirePng = true)
+
     private fun readCompleteImage(file: Path, bytes: ByteArray?, requirePng: Boolean): BufferedImage = try {
         ImageIO.createImageInputStream(bytes?.let(::ByteArrayInputStream) ?: file.toFile()).use { input ->
             requireNotNull(input) { OkScriptToolkitBundle.message("templateAsset.splitReadImage", file) }

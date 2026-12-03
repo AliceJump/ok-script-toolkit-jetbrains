@@ -691,6 +691,36 @@ class FrameworkTemplateExportTest {
     }
 
     @Test
+    fun `unchanged Split output still checks source content after the final callback`() {
+        val f = fixture()
+        f.service.templateRenderer = TestTemplateRenderer
+        f.service.saveToAssets(f.assets.toString(), false, null, TemplateExportFormat.SPLIT) { _, _ -> }
+        val crop = f.assets.resolve("templates/button_12x10_2_3.png")
+        val retained = readTemplateFileRevision(crop)
+        val source = f.source.resolve("original.png")
+        val modified = Files.getLastModifiedTime(source)
+        val external = Files.readAllBytes(source).also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
+        var callbacks = 0
+        val failure = assertFailsWith<IllegalStateException> {
+            f.service.saveToAssets(f.assets.toString(), false, null, TemplateExportFormat.SPLIT,
+                expectedEnumRevision = null, beforeCommit = {
+                    callbacks++
+                    Files.walk(f.root).use { paths ->
+                        assertFalse(paths.anyMatch { it.fileName.toString().startsWith(".ok-toolkit-publish-") })
+                    }
+                    Files.write(source, external)
+                    Files.setLastModifiedTime(source, modified)
+                }) { _, _ -> }
+        }
+        assertEquals(OkScriptToolkitBundle.message("templateAsset.exportSourceChanged"), failure.message)
+        assertEquals(1, callbacks)
+        assertEquals(retained, readTemplateFileRevision(crop))
+        assertContentEquals(external, Files.readAllBytes(source))
+        assertEquals(modified, Files.getLastModifiedTime(source))
+        assertNoTemplateStaging(f.root)
+    }
+
+    @Test
     fun `loading another image directory sharing the same physical COCO keeps the original export snapshot`() {
         for (format in TemplateExportFormat.entries) {
             val f = fixture()
