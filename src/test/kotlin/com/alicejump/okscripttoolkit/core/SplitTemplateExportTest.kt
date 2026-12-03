@@ -255,6 +255,8 @@ class SplitTemplateExportTest {
     @Test
     fun `duplicate RGB validation ignores alpha but rejects changed pixels and dimensions without replacing output`() {
         val f = fixture()
+        // Warm dimension-only validation before this source needs actual pixels for duplicate comparison.
+        SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
         val other = BufferedImage(12, 10, BufferedImage.TYPE_INT_ARGB)
         for (y in 0 until 10) for (x in 0 until 12) other.setRGB(x, y, (200 shl 24) or (f.image.getRGB(x, y) and 0xffffff))
         val otherSource = f.source.resolve("other.png")
