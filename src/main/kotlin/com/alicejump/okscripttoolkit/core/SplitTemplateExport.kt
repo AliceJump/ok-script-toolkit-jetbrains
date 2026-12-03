@@ -169,6 +169,9 @@ object SplitTemplateExport {
         val images = data.images.associateBy { it.id }
         val categories = data.categories.associate { it.id to it.name }
         val nameCounts = data.annotations.groupingBy { categories[it.categoryId] }.eachCount()
+        val pixelSources = data.annotations.asSequence().filter { annotation ->
+            categories[annotation.categoryId]?.let { name -> nameCounts.getValue(name) > 1 && !name.startsWith("box_") } == true
+        }.mapNotNull { images[it.imageId]?.fileName }.map { sourceFolder.resolve(it).normalize() }.toSet()
         onProgress(0, data.annotations.size)
         Files.createDirectories(output)
         val stage = Files.createTempDirectory(output, ".ok-toolkit-split-")
@@ -186,6 +189,7 @@ object SplitTemplateExport {
             val pathHashes = mutableMapOf<Path, String>()
             var previousSource: Path? = null
             var previousImage: BufferedImage? = null
+            var previousDimensions: TemplateImageDimensions? = null
             var previousHash = ""
             for ((index, annotation) in data.annotations.withIndex()) {
                 onProgress(index, data.annotations.size)
@@ -200,11 +204,13 @@ object SplitTemplateExport {
                         message("templateAsset.nativeSourceChanged", info.fileName)
                     }
                     previousImage?.flush()
-                    previousImage = RuntimeTemplateSources.readCompleteImage(imagePath, sourceBytes)
+                    previousImage = if (imagePath in pixelSources) RuntimeTemplateSources.readCompleteImage(imagePath, sourceBytes) else null
+                    previousDimensions = previousImage?.let { TemplateImageDimensions(it.width, it.height) }
+                        ?: templateImageValidation.dimensions(imagePath, sourceBytes, previousHash)
                     previousSource = imagePath
                 }
                 sourceHashes[info.id.toString()] = previousHash
-                val image = checkNotNull(previousImage)
+                val sourceDimensions = checkNotNull(previousDimensions)
                 val bbox = rawBoxes[annotation.id] ?: annotation.bbox.map(Int::toDouble)
                 require(bbox.size == 4 && bbox.all(Double::isFinite)) { message("templateAsset.splitInvalidGeometry", name) }
                 // Math.rint matches Python round's ties-to-even rule; round the endpoints.
@@ -213,15 +219,15 @@ object SplitTemplateExport {
                     message("templateAsset.splitInvalidGeometry", name)
                 }
                 val (x1, y1, x2, y2) = coordinates.map(Double::toInt)
-                require(name.isNotEmpty() && x2 > x1 && y2 > y1 && x2 <= image.width && y2 <= image.height) {
+                require(name.isNotEmpty() && x2 > x1 && y2 > y1 && x2 <= sourceDimensions.width && y2 <= sourceDimensions.height) {
                     message("templateAsset.splitInvalidGeometry", name)
                 }
-                val filename = SplitTemplateFormat.filename(name, image.width, image.height, x1, y1)
+                val filename = SplitTemplateFormat.filename(name, sourceDimensions.width, sourceDimensions.height, x1, y1)
                 val size = (x2 - x1) to (y2 - y1)
                 // Unique names need no crop. Repeated names compare RGB samples without
                 // PNG encoding; box_ output is white and the framework ignores alpha.
                 val hash = if (nameCounts.getValue(name) > 1 && !name.startsWith("box_"))
-                    cropRgbHash(image, x1, y1, size.first, size.second) else null
+                    cropRgbHash(checkNotNull(previousImage), x1, y1, size.first, size.second) else null
                 val prior = seen[name]
                 if (prior != null) {
                     require(prior == filename && dimensions.getValue(prior) == size &&
@@ -241,11 +247,15 @@ object SplitTemplateExport {
                 frameworkExportData(data, sourceText), sourceHashes = sourceHashes)
             val nativeFiles = validateTemplateRenderOutput(request, renderer.render(request))
             require(nativeFiles.toSet() == seen.values.toSet()) { message("templateAsset.nativeOutputInvalid") }
+            val unchangedFiles = mutableSetOf<String>()
             for (filename in nativeFiles) {
-                val image = RuntimeTemplateSources.readCompletePng(rendered.resolve(filename))
-                try {
-                    require((image.width to image.height) == dimensions.getValue(filename)) { message("templateAsset.nativeOutputInvalid") }
-                } finally { image.flush() }
+                val file = rendered.resolve(filename)
+                val snapshot = readTemplateFileSnapshot(file)
+                val revision = requireNotNull(snapshot.revision as? TemplateFileRevision.Present) { message("templateAsset.nativeOutputInvalid") }
+                val size = templateImageValidation.dimensions(file, snapshot.bytes, revision.sha256, requirePng = true)
+                require((size.width to size.height) == dimensions.getValue(filename)) { message("templateAsset.nativeOutputInvalid") }
+                val original = existingRevisions[filename] as? TemplateFileRevision.Present
+                if (original != null && original.size == revision.size && original.sha256 == revision.sha256) unchangedFiles += filename
             }
             var stagedEnum: Path? = null
             if (enumTarget != null && writeEnum != null) {
@@ -278,6 +288,7 @@ object SplitTemplateExport {
                 if (original != null) replacements[original] = filename
             }
             for (original in existing) {
+                if (original in unchangedFiles) continue
                 val replacement = replacements[original]
                 moves += TemplateFileMove(output.resolve(replacement ?: original), replacement?.let(rendered::resolve),
                     stage.resolve("old").resolve(original), existingRevisions.getValue(original), changed, original = output.resolve(original))
@@ -298,14 +309,18 @@ object SplitTemplateExport {
             beforeCommit()
             check(resolveTemplatePhysicalPath(requestedOutput) == output) { message("templateAsset.splitOutputChanged") }
             if (enumFile != null && resolveTemplatePhysicalPath(enumFile) != enumTarget) throw TemplateEnumRevisionChangedException(enumFile)
-            // Keep the final callback next to capture. Full content checks still follow each capture.
+            // Unchanged files stay public, so verify their full version instead of a captured backup.
             require(existingFiles(output) == existing) { message("templateAsset.splitOutputChanged") }
+            for (filename in unchangedFiles) requireTemplateFileRevision(output.resolve(filename), existingRevisions.getValue(filename), changed)
             for (move in moves) requireTemplateFileMetadata(move.original, move.expected, move.changed)
             try {
                 for (move in moves) {
                     fileOperations.commit(move, workspaces.getValue(move.destination.parent))
                 }
                 require(existingFiles(output).toSet() == newFiles) { message("templateAsset.splitOutputChanged") }
+                if (moves.isNotEmpty()) {
+                    for (filename in unchangedFiles) requireTemplateFileRevision(output.resolve(filename), existingRevisions.getValue(filename), changed)
+                }
             } catch (error: Throwable) {
                 val failures = mutableListOf<Throwable>()
                 val retained = mutableListOf<TemplateRollbackCapture>()

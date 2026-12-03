@@ -127,12 +127,13 @@ internal fun readNativePackedData(output: Path, files: List<String>, expected: C
         OkScriptToolkitBundle.message("templateAsset.nativeOutputInvalid")
     }
     for ((file, records) in data.images.groupBy { it.fileName }) {
-        val image = RuntimeTemplateSources.readCompletePng(output.resolve(file))
-        try {
-            require(records.all { it.width == image.width && it.height == image.height }) {
-                OkScriptToolkitBundle.message("templateAsset.nativeOutputInvalid")
-            }
-        } finally { image.flush() }
+        val path = output.resolve(file)
+        val snapshot = readTemplateFileSnapshot(path)
+        val revision = requireNotNull(snapshot.revision as? TemplateFileRevision.Present) { OkScriptToolkitBundle.message("templateAsset.nativeOutputInvalid") }
+        val size = templateImageValidation.dimensions(path, snapshot.bytes, revision.sha256, requirePng = true)
+        require(records.all { it.width == size.width && it.height == size.height }) {
+            OkScriptToolkitBundle.message("templateAsset.nativeOutputInvalid")
+        }
     }
     return data
 }

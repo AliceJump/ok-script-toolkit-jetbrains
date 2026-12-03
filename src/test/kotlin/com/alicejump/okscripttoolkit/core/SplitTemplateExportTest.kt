@@ -46,6 +46,11 @@ class SplitTemplateExportTest {
         return Fixture(root, source, root.resolve("assets"), data, image)
     }
 
+    private fun changeSourceCrop(f: Fixture) {
+        f.image.setRGB(2, 3, 0xffef3210.toInt())
+        check(ImageIO.write(f.image, "png", f.source.resolve("source.png").toFile()))
+    }
+
     private fun pngChunk(type: String, content: ByteArray): ByteArray = ByteArrayOutputStream().use { bytes ->
         val body = type.toByteArray(Charsets.US_ASCII) + content
         val checksum = CRC32().also { it.update(body) }
@@ -250,6 +255,8 @@ class SplitTemplateExportTest {
     @Test
     fun `duplicate RGB validation ignores alpha but rejects changed pixels and dimensions without replacing output`() {
         val f = fixture()
+        // Warm dimension-only validation before this source needs actual pixels for duplicate comparison.
+        SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
         val other = BufferedImage(12, 10, BufferedImage.TYPE_INT_ARGB)
         for (y in 0 until 10) for (x in 0 until 12) other.setRGB(x, y, (200 shl 24) or (f.image.getRGB(x, y) and 0xffffff))
         val otherSource = f.source.resolve("other.png")
@@ -315,6 +322,168 @@ class SplitTemplateExportTest {
         SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
         assertEquals("keep", Files.readString(output.resolve("notes/keep.txt")))
         assertFalse(Files.exists(output.resolve("old_12x10_0_0.png")))
+    }
+
+    @Test
+    fun `identical Split output skips installation but still runs rendering final callbacks and cancellation`() {
+        for (cancel in listOf(false, true)) {
+            val f = fixture()
+            SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
+            val crop = f.assets.resolve("templates/保存_1920x1080_按钮_12x10_2_3.png")
+            val original = readTemplateFileRevision(crop)
+            val cancelled = IllegalStateException("cancel unchanged export")
+            var renders = 0
+            var callbacks = 0
+            var commits = 0
+            val publish = {
+                SplitTemplateExport.export(f.data, f.source, f.assets, expectedEnumRevision = null,
+                    beforeCommit = {
+                        callbacks++
+                        Files.walk(f.root).use { paths ->
+                            assertFalse(paths.anyMatch { it.fileName.toString().startsWith(".ok-toolkit-publish-") }, "unchanged crops need no installation workspace")
+                        }
+                        if (cancel) throw cancelled
+                    },
+                    fileOperations = SplitTemplateFileOperations(commit = { move, workspace ->
+                        commits++
+                        commitTemplateFile(move, workspace)
+                    }), renderer = TemplateRenderer { request ->
+                        renders++
+                        TestTemplateRenderer.render(request)
+                    })
+            }
+            if (cancel) assertTrue(assertFailsWith<IllegalStateException>(block = publish) === cancelled)
+            else publish()
+            assertEquals(1, renders)
+            assertEquals(1, callbacks)
+            assertEquals(0, commits)
+            assertEquals(original, readTemplateFileRevision(crop), "retain the original identity, timestamp and exact bytes")
+            assertNoTemplateStaging(f.root)
+        }
+    }
+
+    @Test
+    fun `mixed Split export installs only changed crops and still removes stale files`() {
+        val f = fixture()
+        f.data.categories += CocoCategory(2, "box_region")
+        f.data.annotations += CocoAnnotation(2, 1, 2, intArrayOf(2, 3, 4, 2), 8)
+        SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
+        val output = f.assets.resolve("templates")
+        val changedCrop = output.resolve("保存_1920x1080_按钮_12x10_2_3.png")
+        val unchangedCrop = output.resolve("box_region_12x10_2_3.png")
+        val original = readTemplateFileRevision(changedCrop)
+        val retained = readTemplateFileRevision(unchangedCrop)
+        val stale = Files.writeString(output.resolve("stale_12x10_0_0.png"), "stale crop")
+        changeSourceCrop(f)
+        val committed = mutableListOf<Path>()
+        SplitTemplateExport.export(f.data, f.source, f.assets, expectedEnumRevision = null,
+            fileOperations = SplitTemplateFileOperations(commit = { move, workspace ->
+                committed.add(move.destination)
+                commitTemplateFile(move, workspace)
+            }), renderer = TestTemplateRenderer)
+        assertEquals(setOf(changedCrop, stale), committed.toSet())
+        assertTrue(readTemplateFileRevision(changedCrop) != original)
+        assertEquals(retained, readTemplateFileRevision(unchangedCrop))
+        assertFalse(Files.exists(stale))
+        assertNoTemplateStaging(f.root)
+    }
+
+    @Test
+    fun `unchanged Split crops do not skip independent enum generation and installation`() {
+        val f = fixture()
+        val enum = f.root.resolve("Labels.py")
+        SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enum,
+            writeEnum = { file, _ -> Files.writeString(file, "old enum"); Unit }, renderer = TestTemplateRenderer)
+        val crop = f.assets.resolve("templates/保存_1920x1080_按钮_12x10_2_3.png")
+        val retained = readTemplateFileRevision(crop)
+        val committed = mutableListOf<Path>()
+        var generated = false
+        SplitTemplateExport.export(f.data, f.source, f.assets, enumFile = enum,
+            writeEnum = { file, names ->
+                generated = true
+                assertEquals(listOf("保存_1920x1080_按钮"), names)
+                Files.writeString(file, "new enum")
+                Unit
+            }, expectedEnumRevision = readTemplateFileRevision(enum),
+            fileOperations = SplitTemplateFileOperations(commit = { move, workspace ->
+                committed.add(move.destination)
+                commitTemplateFile(move, workspace)
+            }), renderer = TestTemplateRenderer)
+        assertTrue(generated)
+        assertEquals(listOf(enum), committed)
+        assertEquals("new enum", Files.readString(enum))
+        assertEquals(retained, readTemplateFileRevision(crop))
+        assertNoTemplateStaging(f.root)
+    }
+
+    @Test
+    fun `unchanged Split crops reject final callback edits with unchanged size and timestamp or replacement identity`() {
+        for (replace in listOf(false, true)) {
+            val f = fixture()
+            SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
+            val crop = f.assets.resolve("templates/保存_1920x1080_按钮_12x10_2_3.png")
+            val original = Files.readAllBytes(crop)
+            val modified = Files.getLastModifiedTime(crop)
+            val external = if (replace) original else original.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
+            var callbacks = 0
+            val error = assertFailsWith<IllegalStateException> {
+                SplitTemplateExport.export(f.data, f.source, f.assets, expectedEnumRevision = null,
+                    beforeCommit = {
+                        callbacks++
+                        if (replace) {
+                            val replacement = Files.write(f.root.resolve("external.png"), external)
+                            Files.setLastModifiedTime(replacement, modified)
+                            Files.move(replacement, crop, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        } else {
+                            Files.write(crop, external)
+                            Files.setLastModifiedTime(crop, modified)
+                        }
+                    }, fileOperations = SplitTemplateFileOperations(commit = { _, _ -> error("unchanged export must not install files") }),
+                    renderer = TestTemplateRenderer)
+            }
+            assertEquals(OkScriptToolkitBundle.message("templateAsset.splitOutputChanged"), error.message)
+            assertEquals(1, callbacks)
+            assertContentEquals(external, Files.readAllBytes(crop))
+            assertEquals(modified, Files.getLastModifiedTime(crop))
+            assertNoTemplateStaging(f.root)
+        }
+    }
+
+    @Test
+    fun `mixed Split commit rejects changed skipped files while preserving external edits and rolling back installed files`() {
+        val f = fixture()
+        f.data.categories += CocoCategory(2, "box_region")
+        f.data.annotations += CocoAnnotation(2, 1, 2, intArrayOf(2, 3, 4, 2), 8)
+        SplitTemplateExport.export(f.data, f.source, f.assets, renderer = TestTemplateRenderer)
+        val output = f.assets.resolve("templates")
+        val changedCrop = output.resolve("保存_1920x1080_按钮_12x10_2_3.png")
+        val unchangedCrop = output.resolve("box_region_12x10_2_3.png")
+        val original = Files.readAllBytes(changedCrop)
+        val unchanged = Files.readAllBytes(unchangedCrop)
+        val modified = Files.getLastModifiedTime(unchangedCrop)
+        val external = unchanged.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
+        changeSourceCrop(f)
+        val committed = mutableListOf<Path>()
+        val rolledBack = mutableListOf<Path>()
+        val failure = assertFailsWith<TemplateExportRolledBackException> {
+            SplitTemplateExport.export(f.data, f.source, f.assets, expectedEnumRevision = null,
+                fileOperations = SplitTemplateFileOperations(commit = { move, workspace ->
+                    committed.add(move.destination)
+                    commitTemplateFile(move, workspace)
+                    Files.write(unchangedCrop, external)
+                    Files.setLastModifiedTime(unchangedCrop, modified)
+                }, rollback = { move, workspace ->
+                    rolledBack.add(move.destination)
+                    rollbackTemplateFile(move, workspace)
+                }), renderer = TestTemplateRenderer)
+        }
+        assertEquals(OkScriptToolkitBundle.message("templateAsset.splitOutputChanged"), failure.cause?.message)
+        assertEquals(listOf(changedCrop), committed)
+        assertEquals(listOf(changedCrop), rolledBack)
+        assertContentEquals(original, Files.readAllBytes(changedCrop))
+        assertContentEquals(external, Files.readAllBytes(unchangedCrop))
+        assertEquals(modified, Files.getLastModifiedTime(unchangedCrop))
+        assertEquals(listOf(changedCrop), failure.captures.map { it.file })
     }
 
     @Test
@@ -650,6 +819,7 @@ class SplitTemplateExportTest {
         val output = f.assets.resolve("templates")
         val crop = Files.list(output).use { it.toList().single() }
         val original = Files.readAllBytes(crop)
+        changeSourceCrop(f)
         val enumFile = Files.writeString(f.assets.resolve("Labels.py"), "original enum")
         val commitFailure = IllegalStateException("injected final enum failure")
         var quarantine: Path? = null
@@ -736,6 +906,7 @@ class SplitTemplateExportTest {
         val output = f.assets.resolve("templates")
         val crop = Files.list(output).use { it.toList().single() }
         val original = Files.readAllBytes(crop)
+        changeSourceCrop(f)
         val enumFile = Files.writeString(f.assets.resolve("Labels.py"), "original enum")
         val rejected = IllegalStateException("injected final enum failure")
         var writer: java.nio.channels.SeekableByteChannel? = null
@@ -786,6 +957,7 @@ class SplitTemplateExportTest {
         val output = f.assets.resolve("templates")
         val oldCrop = Files.list(output).use { it.toList().single() }
         val original = Files.readAllBytes(oldCrop)
+        changeSourceCrop(f)
         val originalEnum = Files.readAllBytes(enumFile)
         val rejected = IllegalStateException("fresh project configuration changed")
         var callbacks = 0
